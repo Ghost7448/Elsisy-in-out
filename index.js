@@ -207,8 +207,8 @@ function buildLeaderboardEmbed(entries,page){
 }
 function buildLeaderboardButtons(page,count){const pages=Math.max(1,Math.ceil(count/10));return new ActionRowBuilder().addComponents(
   new ButtonBuilder().setCustomId("leaderboard_prev:"+page).setLabel("Previous").setEmoji("◀️").setStyle(ButtonStyle.Secondary).setDisabled(page<=0),
-  new ButtonBuilder().setCustomId("leaderboard_refresh:"+page).setLabel("Refresh").setEmoji("🔄").setStyle(ButtonStyle.Primary),
-  new ButtonBuilder().setCustomId("leaderboard_next:"+page).setLabel("Next").setEmoji("▶️").setStyle(ButtonStyle.Secondary).setDisabled(page>=pages-1));}
+  new ButtonBuilder().setCustomId("leaderboard_next:"+page).setLabel("Next").setEmoji("▶️").setStyle(ButtonStyle.Secondary).setDisabled(page>=pages-1),
+  new ButtonBuilder().setCustomId("leaderboard_refresh:"+page).setLabel("Refresh").setEmoji("🔄").setStyle(ButtonStyle.Secondary));}
 const leaderboardMessages=new Map();
 async function refreshLeaderboardMessages(){if(!leaderboardMessages.size)return;const entries=await getLeaderboardEntries();for(const [id,item] of leaderboardMessages){const pages=Math.max(1,Math.ceil(entries.length/10));item.page=Math.min(item.page,pages-1);try{await item.message.edit({embeds:[buildLeaderboardEmbed(entries,item.page)],components:[buildLeaderboardButtons(item.page,entries.length)]});}catch(error){leaderboardMessages.delete(id);console.warn("Removed unavailable leaderboard message:",error.message);}}}
 
