@@ -209,6 +209,19 @@ function buildLeaderboardButtons(page,count){const pages=Math.max(1,Math.ceil(co
   new ButtonBuilder().setCustomId("leaderboard_prev:"+page).setLabel("Previous").setEmoji("◀️").setStyle(ButtonStyle.Secondary).setDisabled(page<=0),
   new ButtonBuilder().setCustomId("leaderboard_next:"+page).setLabel("Next").setEmoji("▶️").setStyle(ButtonStyle.Secondary).setDisabled(page>=pages-1),
   new ButtonBuilder().setCustomId("leaderboard_refresh:"+page).setLabel("Refresh").setEmoji("🔄").setStyle(ButtonStyle.Secondary));}
+
+// Compare only the visible leaderboard content. Discord embed timestamps are deliberately
+// excluded so Refresh never changes the message date/time unless a displayed value changed.
+function isLeaderboardContentUnchanged(currentEmbed, nextEmbed) {
+  if (!currentEmbed || !nextEmbed) return false;
+  const current = currentEmbed.toJSON ? currentEmbed.toJSON() : currentEmbed;
+  const next = nextEmbed.toJSON ? nextEmbed.toJSON() : nextEmbed;
+  return (current.title || "") === (next.title || "") &&
+    (current.description || "") === (next.description || "") &&
+    (current.footer?.text || "") === (next.footer?.text || "") &&
+    (current.color ?? null) === (next.color ?? null) &&
+    JSON.stringify(current.fields || []) === JSON.stringify(next.fields || []);
+}
 const leaderboardMessages=new Map();
 const leaderboardRefreshLocks=new Set();
 async function refreshLeaderboardMessages(){
@@ -532,16 +545,12 @@ client.on(Events.InteractionCreate, async interaction => {
 
       const updatedEmbed=buildLeaderboardEmbed(entries,page);
       const oldEmbed=freshMessage.embeds?.[0];
-      const oldDescription=oldEmbed?.description || "";
-      const newDescription=updatedEmbed.data.description || "";
-      const oldFooter=oldEmbed?.footer?.text || "";
-      const newFooter=updatedEmbed.data.footer?.text || "";
 
-      // If Refresh produces exactly the same visible ranking and page,
-      // keep the existing Discord embed untouched and only acknowledge the user.
+      // Refresh only edits the original embed when a displayed member, rank, or
+      // formatted work duration has actually changed. The embed timestamp is
+      // refreshed only alongside a real content change.
       if(action==="leaderboard_refresh" &&
-         oldDescription===newDescription &&
-         oldFooter===newFooter){
+         isLeaderboardContentUnchanged(oldEmbed,updatedEmbed)){
         leaderboardMessages.set(messageId,{message:freshMessage,page});
         await interaction.followUp({
           content:"ℹ️ مفيش أي تغييرات جديدة. ساعات الحضور والترتيب زي ما هما، والـ Leaderboard متغيرش.",
