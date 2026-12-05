@@ -26,9 +26,11 @@ const KICK_USERNAME = (
 
 const KICK_CLIENT_ID = process.env.KICK_CLIENT_ID;
 const KICK_CLIENT_SECRET = process.env.KICK_CLIENT_SECRET;
+// Check Kick live status every 5 seconds by default.
+// Keep a 5-second floor to avoid excessive API polling.
 const KICK_API_POLL_MS = Math.max(
-  15000,
-  Number(process.env.KICK_API_POLL_MS) || 30000
+  5000,
+  Number(process.env.KICK_API_POLL_MS) || 5000
 );
 
 if (!DISCORD_TOKEN) {
