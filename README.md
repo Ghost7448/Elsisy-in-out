@@ -34,9 +34,9 @@ Do not add `DATABASE_URL` and do not create a Railway PostgreSQL database. The b
 
 - The attendance panel contains IN, OUT, and BREAK lists.
 - Clock In, Clock Out, and Break / Resume buttons are enabled only while the configured Kick channel is live.
-- When the Kick stream goes offline, the panel switches to OFFLINE immediately and active IN and BREAK sessions are closed.
-- When the Kick stream starts, the bot posts an `@everyone` announcement above a refreshed attendance panel. The bot needs the Discord **Mention @everyone, @here, and All Roles** permission in that channel.
-- `/leaderboard` shows cumulative staff work time, rankings, and page buttons. It refreshes every minute.
+- Kick status is checked every 5 seconds by default. The bot resolves the channel ID once and polls Kick's dedicated `/public/v1/users/livestreams` endpoint for live status instead of repeatedly relying on the channel-details endpoint. Kick API propagation can still introduce some delay.
+- When the Kick stream starts, the bot mentions role `<@&1529144154045808843>` in the **same message** as the refreshed attendance embed. The bot needs permission to mention that role, and the role must be mentionable or the bot must have permission to mention all roles.
+- `/leaderboard` shows cumulative staff work time, rankings, and Previous / Refresh / Next buttons. The embed uses dark red, Refresh updates it immediately, and it also refreshes automatically every minute.
 - Break time is excluded from work totals. Pressing Clock In while on Break resumes the current shift.
 - The bot stores panel and attendance state in the Supabase `public.kv` table.
 - Old slash commands and the legacy leaderboard are removed during startup.
