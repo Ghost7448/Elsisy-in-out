@@ -210,6 +210,7 @@ function buildLeaderboardButtons(page,count){const pages=Math.max(1,Math.ceil(co
   new ButtonBuilder().setCustomId("leaderboard_next:"+page).setLabel("Next").setEmoji("▶️").setStyle(ButtonStyle.Secondary).setDisabled(page>=pages-1),
   new ButtonBuilder().setCustomId("leaderboard_refresh:"+page).setLabel("Refresh").setEmoji("🔄").setStyle(ButtonStyle.Secondary));}
 const leaderboardMessages=new Map();
+const leaderboardRefreshLocks=new Set();
 async function refreshLeaderboardMessages(){
   if(!leaderboardMessages.size)return;
 
@@ -459,9 +460,61 @@ client.on(Events.InteractionCreate, async interaction => {
   }
   if(!interaction.isButton())return;
   if(interaction.customId.startsWith("leaderboard_prev:")||interaction.customId.startsWith("leaderboard_next:")||interaction.customId.startsWith("leaderboard_refresh:")){
-    const [action,pageText]=interaction.customId.split(":");const currentPage=Number(pageText)||0;await interaction.deferUpdate();
-    try{const entries=await getLeaderboardEntries(),pages=Math.max(1,Math.ceil(entries.length/10));const page=action==="leaderboard_refresh"?Math.min(currentPage,pages-1):Math.min(Math.max(0,currentPage+(action==="leaderboard_next"?1:-1)),pages-1);await interaction.message.edit({embeds:[buildLeaderboardEmbed(entries,page)],components:[buildLeaderboardButtons(page,entries.length)]});leaderboardMessages.set(interaction.message.id,{message:interaction.message,page});if(action==="leaderboard_refresh")await interaction.followUp({content:"✅ تم تحديث الـ Leaderboard فورياً.",ephemeral:true});}
-    catch(error){console.error("Leaderboard page/refresh action failed:",error);if(action==="leaderboard_refresh")await interaction.followUp({content:"❌ مقدرتش أحدث الـ Leaderboard، حاول تاني.",ephemeral:true}).catch(()=>{});}
+    const [action,pageText]=interaction.customId.split(":");
+    const currentPage=Number(pageText)||0;
+    const messageId=interaction.message.id;
+
+    if(leaderboardRefreshLocks.has(messageId)){
+      await interaction.reply({content:"⏳ التحديث شغال بالفعل، استنى لحظة.",ephemeral:true}).catch(()=>{});
+      return;
+    }
+
+    leaderboardRefreshLocks.add(messageId);
+    try{
+      // Acknowledge the component immediately so Discord does not expire the interaction.
+      await interaction.deferUpdate();
+
+      // Do not touch the Discord message unless the database read succeeds.
+      const entries=await getLeaderboardEntries();
+      const pages=Math.max(1,Math.ceil(entries.length/10));
+      const page=action==="leaderboard_refresh"
+        ? Math.min(currentPage,pages-1)
+        : Math.min(Math.max(0,currentPage+(action==="leaderboard_next"?1:-1)),pages-1);
+
+      // Fetch a fresh message object instead of editing a potentially stale cached one.
+      const channel=interaction.channel || await client.channels.fetch(interaction.channelId);
+      if(!channel || !channel.messages) throw new Error("Leaderboard channel is unavailable.");
+      const freshMessage=await channel.messages.fetch(messageId);
+
+      await freshMessage.edit({
+        embeds:[buildLeaderboardEmbed(entries,page)],
+        components:[buildLeaderboardButtons(page,entries.length)]
+      });
+
+      leaderboardMessages.set(messageId,{message:freshMessage,page});
+      if(action==="leaderboard_refresh"){
+        await interaction.followUp({content:"✅ تم تحديث الـ Leaderboard فورياً.",ephemeral:true}).catch(error=>{
+          console.warn("Leaderboard refreshed, but confirmation could not be sent:",error.message);
+        });
+      }
+    }catch(error){
+      console.error("Leaderboard page/refresh action failed:",{
+        message:error.message,
+        code:error.code,
+        status:error.status,
+        stack:error.stack
+      });
+      if(action==="leaderboard_refresh"){
+        await interaction.followUp({
+          content:"❌ فشل التحديث، لكن رسالة الـ Leaderboard القديمة لم يتم حذفها. راجع Logs لمعرفة السبب.",
+          ephemeral:true
+        }).catch(followUpError=>{
+          console.warn("Could not send leaderboard error notice:",followUpError.message);
+        });
+      }
+    }finally{
+      leaderboardRefreshLocks.delete(messageId);
+    }
     return;
   }
 
