@@ -525,10 +525,56 @@ client.on(Events.InteractionCreate, async interaction => {
   }
 });
 
+async function removeOldCommandsAndLeaderboard() {
+  // Remove legacy global and server-specific slash commands.
+  await client.application.commands.set([]).catch(error => {
+    console.warn("Could not clear global slash commands:", error.message);
+  });
+
+  for (const guild of client.guilds.cache.values()) {
+    await guild.commands.set([]).catch(error => {
+      console.warn(
+        "Could not clear slash commands in guild " + guild.id + ":",
+        error.message
+      );
+    });
+  }
+
+  // The old leaderboard panel is no longer part of this buttons-only bot.
+  const oldLeaderboardId = await db.get("leaderboardMessage");
+  if (oldLeaderboardId) {
+    const oldLeaderboardChannelId =
+      process.env.LEADERBOARD_CHANNEL_ID || "1504844722328440862";
+
+    const oldChannel = await client.channels
+      .fetch(oldLeaderboardChannelId)
+      .catch(() => null);
+
+    if (oldChannel && oldChannel.messages) {
+      const oldMessage = await oldChannel.messages
+        .fetch(oldLeaderboardId)
+        .catch(() => null);
+
+      if (oldMessage) {
+        await oldMessage.delete().catch(error => {
+          console.warn("Could not delete old leaderboard panel:", error.message);
+        });
+      }
+    }
+
+    await db.delete("leaderboardMessage");
+  }
+
+  await db.delete("leaderboardType");
+  await db.delete("leaderboardPeriod");
+}
+
 // ================= READY =================
 
 client.once(Events.ClientReady, async readyClient => {
   console.log("Logged in as " + readyClient.user.tag);
+
+  await removeOldCommandsAndLeaderboard();
 
   try {
     await refreshKickStatus();
