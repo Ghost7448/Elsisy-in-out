@@ -122,7 +122,7 @@ async function kickApiRequest(url, retry = true) {
 async function fetchKickLiveStatus() {
   const url =
     "https://api.kick.com/public/v1/channels?slug=" +
-    encodeURIComponent(KICK_USERNAME);
+    encodeURIComponent(KICK_USERNAME.toLowerCase());
 
   const result = await kickApiRequest(url);
   const channel = Array.isArray(result.data) ? result.data[0] : null;
