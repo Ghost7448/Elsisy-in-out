@@ -18,6 +18,7 @@ const db = require("./database");
 const DISCORD_TOKEN = process.env.TOKEN || process.env.DISCORD_TOKEN;
 const SHIFT_CHANNEL_ID =
   process.env.SHIFT_CHANNEL_ID || "1503153290928717990";
+const LIVE_ANNOUNCE_ROLE_ID = "1529144154045808843";
 
 const KICK_USERNAME = (
   process.env.KICK_USERNAME ||
@@ -56,6 +57,7 @@ let kickTokenExpiresAt = 0;
 let kickLive = false;
 let kickStatusKnown = false;
 let kickCheckPromise = null;
+let kickBroadcasterUserId = null;
 
 // ================= KICK API =================
 
@@ -123,20 +125,29 @@ async function kickApiRequest(url, retry = true) {
 }
 
 async function fetchKickLiveStatus() {
-  const url =
-    "https://api.kick.com/public/v1/channels?slug=" +
-    encodeURIComponent(KICK_USERNAME.toLowerCase());
+  // Resolve the broadcaster ID once, then poll Kick's dedicated live-streams endpoint.
+  if (!kickBroadcasterUserId) {
+    const channelUrl =
+      "https://api.kick.com/public/v1/channels?slug=" +
+      encodeURIComponent(KICK_USERNAME.toLowerCase());
+    const channelResult = await kickApiRequest(channelUrl);
+    const channel = Array.isArray(channelResult.data) ? channelResult.data[0] : null;
 
-  const result = await kickApiRequest(url);
-  const channel = Array.isArray(result.data) ? result.data[0] : null;
+    if (!channel) {
+      throw new Error("Kick channel not found for username: " + KICK_USERNAME);
+    }
 
-  if (!channel) {
-    throw new Error(
-      "Kick channel not found for username: " + KICK_USERNAME
-    );
+    kickBroadcasterUserId = channel.broadcaster_user_id || channel.user_id || null;
+    if (!kickBroadcasterUserId) {
+      throw new Error("Kick API did not return broadcaster_user_id for: " + KICK_USERNAME);
+    }
   }
 
-  return Boolean(channel.stream && channel.stream.is_live === true);
+  const liveUrl =
+    "https://api.kick.com/public/v1/users/livestreams?user_id=" +
+    encodeURIComponent(String(kickBroadcasterUserId));
+  const liveResult = await kickApiRequest(liveUrl);
+  return Array.isArray(liveResult.data) && liveResult.data.length > 0;
 }
 
 // ================= ATTENDANCE STATE =================
@@ -192,10 +203,11 @@ async function getLeaderboardEntries() {
 function buildLeaderboardEmbed(entries,page){
   const size=10,pages=Math.max(1,Math.ceil(entries.length/size)),p=Math.min(Math.max(0,page),pages-1),slice=entries.slice(p*size,(p+1)*size);
   const desc=slice.length?slice.map((e,i)=>{const rank=p*size+i+1,medal=rank===1?"🥇":rank===2?"🥈":rank===3?"🥉":"**"+rank+".**";return medal+" <@"+e.userId+"> — **"+formatDuration(e.milliseconds)+"**";}).join("\n"):"لسه مفيش ساعات حضور مسجلة.";
-  return new EmbedBuilder().setColor(0x5865f2).setTitle("🏆 Staff Attendance Leaderboard").setDescription(desc).setFooter({text:"Page "+(p+1)+" / "+pages+" • Updates every minute"}).setTimestamp();
+  return new EmbedBuilder().setColor(0x8b0000).setTitle("🏆 Staff Attendance Leaderboard").setDescription(desc).setFooter({text:"Page "+(p+1)+" / "+pages+" • Updates every minute"}).setTimestamp();
 }
 function buildLeaderboardButtons(page,count){const pages=Math.max(1,Math.ceil(count/10));return new ActionRowBuilder().addComponents(
   new ButtonBuilder().setCustomId("leaderboard_prev:"+page).setLabel("Previous").setEmoji("◀️").setStyle(ButtonStyle.Secondary).setDisabled(page<=0),
+  new ButtonBuilder().setCustomId("leaderboard_refresh:"+page).setLabel("Refresh").setEmoji("🔄").setStyle(ButtonStyle.Primary),
   new ButtonBuilder().setCustomId("leaderboard_next:"+page).setLabel("Next").setEmoji("▶️").setStyle(ButtonStyle.Secondary).setDisabled(page>=pages-1));}
 const leaderboardMessages=new Map();
 async function refreshLeaderboardMessages(){if(!leaderboardMessages.size)return;const entries=await getLeaderboardEntries();for(const [id,item] of leaderboardMessages){const pages=Math.max(1,Math.ceil(entries.length/10));item.page=Math.min(item.page,pages-1);try{await item.message.edit({embeds:[buildLeaderboardEmbed(entries,item.page)],components:[buildLeaderboardButtons(item.page,entries.length)]});}catch(error){leaderboardMessages.delete(id);console.warn("Removed unavailable leaderboard message:",error.message);}}}
@@ -283,7 +295,7 @@ async function updateBoard(announcement = null) {
   try {
     await statusMessage.edit({
       content: announcement || null,
-      allowedMentions: announcement ? { parse: ["everyone"] } : { parse: [] },
+      allowedMentions: announcement ? { parse: [], roles: [LIVE_ANNOUNCE_ROLE_ID] } : { parse: [] },
       embeds: [buildAttendanceEmbed(lists)],
       components: [buildButtons()]
     });
@@ -340,18 +352,8 @@ async function refreshKickStatus() {
       const wentLive=currentLive&&previousKnown&&!previousLive;
       const changed=!previousKnown||previousLive!==currentLive;
       if(changed){
-        if(wentLive&&statusMessage){
-          const panelChannel=statusMessage.channel;
-          await statusMessage.delete().catch(error=>console.warn("Could not move attendance panel for live announcement:",error.message));
-          statusMessage=null;
-          await panelChannel.send({
-            content:"@everyone",
-            allowedMentions:{parse:["everyone"]}
-          }).catch(error=>console.warn("Could not send live announcement:",error.message));
-          await createOrUpdatePanel();
-        }else{
-          await updateBoard();
-        }
+        // Keep the role mention and attendance embed together in one message.
+        await updateBoard(wentLive ? "<@&" + LIVE_ANNOUNCE_ROLE_ID + ">" : null);
       }
       if(!currentLive){const closed=await clockOutEveryone();if(closed)await updateBoard();}
 
@@ -428,10 +430,10 @@ client.on(Events.InteractionCreate, async interaction => {
     return;
   }
   if(!interaction.isButton())return;
-  if(interaction.customId.startsWith("leaderboard_prev:")||interaction.customId.startsWith("leaderboard_next:")){
+  if(interaction.customId.startsWith("leaderboard_prev:")||interaction.customId.startsWith("leaderboard_next:")||interaction.customId.startsWith("leaderboard_refresh:")){
     const [action,pageText]=interaction.customId.split(":");const currentPage=Number(pageText)||0;await interaction.deferUpdate();
-    try{const entries=await getLeaderboardEntries(),pages=Math.max(1,Math.ceil(entries.length/10));const page=Math.min(Math.max(0,currentPage+(action==="leaderboard_next"?1:-1)),pages-1);await interaction.message.edit({embeds:[buildLeaderboardEmbed(entries,page)],components:[buildLeaderboardButtons(page,entries.length)]});leaderboardMessages.set(interaction.message.id,{message:interaction.message,page});}
-    catch(error){console.error("Leaderboard page change failed:",error);}
+    try{const entries=await getLeaderboardEntries(),pages=Math.max(1,Math.ceil(entries.length/10));const page=action==="leaderboard_refresh"?Math.min(currentPage,pages-1):Math.min(Math.max(0,currentPage+(action==="leaderboard_next"?1:-1)),pages-1);await interaction.message.edit({embeds:[buildLeaderboardEmbed(entries,page)],components:[buildLeaderboardButtons(page,entries.length)]});leaderboardMessages.set(interaction.message.id,{message:interaction.message,page});if(action==="leaderboard_refresh")await interaction.followUp({content:"✅ تم تحديث الـ Leaderboard فورياً.",ephemeral:true});}
+    catch(error){console.error("Leaderboard page/refresh action failed:",error);if(action==="leaderboard_refresh")await interaction.followUp({content:"❌ مقدرتش أحدث الـ Leaderboard، حاول تاني.",ephemeral:true}).catch(()=>{});}
     return;
   }
 
