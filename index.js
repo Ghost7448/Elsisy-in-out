@@ -246,10 +246,16 @@ async function updateBoard() {
 
   const lists = await getAttendanceLists();
 
-  await statusMessage.edit({
-    embeds: [buildAttendanceEmbed(lists)],
-    components: [buildButtons()]
-  });
+  try {
+    await statusMessage.edit({
+      embeds: [buildAttendanceEmbed(lists)],
+      components: [buildButtons()]
+    });
+  } catch (error) {
+    console.error("Could not update the attendance panel; it will be recreated:", error.message);
+    statusMessage = null;
+    throw error;
+  }
 }
 
 async function closeAttendanceSession(userId) {
@@ -590,7 +596,12 @@ client.once(Events.ClientReady, async readyClient => {
     console.error("Initial Kick status check failed:", error.message);
   }
 
-  await createOrUpdatePanel();
+  try {
+    await createOrUpdatePanel();
+  } catch (error) {
+    console.error("Attendance panel could not be created yet:", error.message);
+    console.error("The bot will retry creating the panel automatically.");
+  }
 
   setInterval(async () => {
     try {
@@ -598,9 +609,17 @@ client.once(Events.ClientReady, async readyClient => {
     } catch (error) {
       console.error("Kick status check failed:", error.message);
     }
+
+    if (!statusMessage) {
+      try {
+        await createOrUpdatePanel();
+      } catch (error) {
+        console.error("Attendance panel retry failed:", error.message);
+      }
+    }
   }, KICK_API_POLL_MS);
 
-  console.log("Attendance system is ready.");
+  console.log("Attendance system startup completed.");
 });
 
 // ================= LOGIN =================
