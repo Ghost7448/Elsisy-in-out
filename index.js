@@ -7,7 +7,8 @@ const {
   ActionRowBuilder,
   ButtonBuilder,
   ButtonStyle,
-  EmbedBuilder
+  EmbedBuilder,
+  SlashCommandBuilder
 } = require("discord.js");
 
 const db = require("./database");
@@ -168,6 +169,37 @@ async function getAttendanceLists() {
   return lists;
 }
 
+function formatDuration(ms) {
+  const m=Math.max(0,Math.floor(Number(ms||0)/60000)), d=Math.floor(m/1440), h=Math.floor((m%1440)/60), r=m%60;
+  return d ? d+"d "+h+"h "+r+"m" : h ? h+"h "+r+"m" : r+"m";
+}
+async function getLeaderboardEntries() {
+  const all=await db.all(), totals=new Map(), statuses=new Map(), starts=new Map(), breaks=new Map();
+  for(const x of all){
+    if(x.id.startsWith("totalWorkMs_")) totals.set(x.id.slice(12),Number(x.value)||0);
+    else if(x.id.startsWith("status_")) statuses.set(x.id.slice(7),x.value);
+    else if(x.id.startsWith("shiftStart_")) starts.set(x.id.slice(11),Number(x.value)||0);
+    else if(x.id.startsWith("breakStart_")) breaks.set(x.id.slice(11),Number(x.value)||0);
+  }
+  const ids=new Set([...totals.keys(),...statuses.keys()]), now=Date.now(), entries=[];
+  for(const userId of ids){let ms=totals.get(userId)||0, st=starts.get(userId)||0, status=statuses.get(userId);
+    if(status==="working"&&st) ms+=Math.max(0,now-st);
+    else if(status==="break"&&st) ms+=Math.max(0,(breaks.get(userId)||now)-st);
+    if(ms>0)entries.push({userId,milliseconds:ms});
+  }
+  return entries.sort((a,b)=>b.milliseconds-a.milliseconds);
+}
+function buildLeaderboardEmbed(entries,page){
+  const size=10,pages=Math.max(1,Math.ceil(entries.length/size)),p=Math.min(Math.max(0,page),pages-1),slice=entries.slice(p*size,(p+1)*size);
+  const desc=slice.length?slice.map((e,i)=>{const rank=p*size+i+1,medal=rank===1?"🥇":rank===2?"🥈":rank===3?"🥉":"**"+rank+".**";return medal+" <@"+e.userId+"> — **"+formatDuration(e.milliseconds)+"**";}).join("\n"):"لسه مفيش ساعات حضور مسجلة.";
+  return new EmbedBuilder().setColor(0x5865f2).setTitle("🏆 Staff Attendance Leaderboard").setDescription(desc).setFooter({text:"Page "+(p+1)+" / "+pages+" • Updates every minute"}).setTimestamp();
+}
+function buildLeaderboardButtons(page,count){const pages=Math.max(1,Math.ceil(count/10));return new ActionRowBuilder().addComponents(
+  new ButtonBuilder().setCustomId("leaderboard_prev:"+page).setLabel("Previous").setEmoji("◀️").setStyle(ButtonStyle.Secondary).setDisabled(page<=0),
+  new ButtonBuilder().setCustomId("leaderboard_next:"+page).setLabel("Next").setEmoji("▶️").setStyle(ButtonStyle.Secondary).setDisabled(page>=pages-1));}
+const leaderboardMessages=new Map();
+async function refreshLeaderboardMessages(){if(!leaderboardMessages.size)return;const entries=await getLeaderboardEntries();for(const [id,item] of leaderboardMessages){const pages=Math.max(1,Math.ceil(entries.length/10));item.page=Math.min(item.page,pages-1);try{await item.message.edit({embeds:[buildLeaderboardEmbed(entries,item.page)],components:[buildLeaderboardButtons(item.page,entries.length)]});}catch(error){leaderboardMessages.delete(id);console.warn("Removed unavailable leaderboard message:",error.message);}}}
+
 function formatMemberList(userIds) {
   if (!userIds.length) return "لا يوجد";
 
@@ -243,13 +275,15 @@ function buildButtons() {
   );
 }
 
-async function updateBoard() {
+async function updateBoard(announcement = null) {
   if (!statusMessage) return;
 
   const lists = await getAttendanceLists();
 
   try {
     await statusMessage.edit({
+      content: announcement || null,
+      allowedMentions: announcement ? { parse: ["everyone"] } : { parse: [] },
       embeds: [buildAttendanceEmbed(lists)],
       components: [buildButtons()]
     });
@@ -261,9 +295,15 @@ async function updateBoard() {
 }
 
 async function closeAttendanceSession(userId) {
-  await db.set("status_" + userId, "off");
-  await db.delete("shiftStart_" + userId);
-  await db.delete("breakStart_" + userId);
+  const status=await db.get("status_"+userId), start=Number(await db.get("shiftStart_"+userId))||0;
+  const breakStart=Number(await db.get("breakStart_"+userId))||0, total=Number(await db.get("totalWorkMs_"+userId))||0;
+  let worked=0;
+  if(status==="working"&&start)worked=Math.max(0,Date.now()-start);
+  else if(status==="break"&&start)worked=Math.max(0,breakStart-start);
+  if(worked>0)await db.set("totalWorkMs_"+userId,total+worked);
+  await db.set("status_"+userId,"off");
+  await db.delete("shiftStart_"+userId);
+  await db.delete("breakStart_"+userId);
 }
 
 async function clockOutEveryone() {
@@ -299,17 +339,10 @@ async function refreshKickStatus() {
       kickStatusKnown = true;
       kickLive = currentLive;
 
-      let boardChanged =
-        !previousKnown || previousLive !== currentLive;
-
-      if (!currentLive) {
-        const closedSessions = await clockOutEveryone();
-        if (closedSessions) boardChanged = true;
-      }
-
-      if (boardChanged) {
-        await updateBoard();
-      }
+      const wentLive=currentLive&&previousKnown&&!previousLive;
+      const changed=!previousKnown||previousLive!==currentLive;
+      if(changed)await updateBoard(wentLive?"@everyone":null);
+      if(!currentLive){const closed=await clockOutEveryone();if(closed)await updateBoard();}
 
       return currentLive;
     } catch (error) {
@@ -358,7 +391,8 @@ async function createOrUpdatePanel() {
 
   statusMessage = await channel.send({
     embeds: [buildAttendanceEmbed(lists)],
-    components: [buildButtons()]
+    components: [buildButtons()],
+    allowedMentions: { parse: [] }
   });
 
   await db.set("panelMessage", statusMessage.id);
@@ -376,7 +410,19 @@ function responseEmbed(title, description, color) {
 }
 
 client.on(Events.InteractionCreate, async interaction => {
-  if (!interaction.isButton()) return;
+  if(interaction.isChatInputCommand()&&interaction.commandName==="leaderboard"){
+    await interaction.deferReply();
+    try{const entries=await getLeaderboardEntries();const message=await interaction.editReply({embeds:[buildLeaderboardEmbed(entries,0)],components:[buildLeaderboardButtons(0,entries.length)]});leaderboardMessages.set(message.id,{message,page:0});}
+    catch(error){console.error("Leaderboard command failed:",error);await interaction.editReply("حصل خطأ أثناء تحميل الـ Leaderboard.");}
+    return;
+  }
+  if(!interaction.isButton())return;
+  if(interaction.customId.startsWith("leaderboard_prev:")||interaction.customId.startsWith("leaderboard_next:")){
+    const [action,pageText]=interaction.customId.split(":");const currentPage=Number(pageText)||0;await interaction.deferUpdate();
+    try{const entries=await getLeaderboardEntries(),pages=Math.max(1,Math.ceil(entries.length/10));const page=Math.min(Math.max(0,currentPage+(action==="leaderboard_next"?1:-1)),pages-1);await interaction.message.edit({embeds:[buildLeaderboardEmbed(entries,page)],components:[buildLeaderboardButtons(page,entries.length)]});leaderboardMessages.set(interaction.message.id,{message:interaction.message,page});}
+    catch(error){console.error("Leaderboard page change failed:",error);}
+    return;
+  }
 
   const validButtons = [
     "attendance_clock_in",
@@ -409,20 +455,12 @@ client.on(Events.InteractionCreate, async interaction => {
 
     // CLOCK IN
     if (interaction.customId === "attendance_clock_in") {
-      if (status === "working" || status === "break") {
-        return interaction.editReply({
-          embeds: [
-            responseEmbed(
-              "⚠️ أنت مسجل بالفعل",
-              status === "break"
-                ? "أنت في فترة Break حاليًا."
-                : "أنت داخل الشيفت بالفعل.",
-              0xf1c40f
-            )
-          ]
-        });
+      if(status==="working")return interaction.editReply({embeds:[responseEmbed("⚠️ أنت مسجل بالفعل","أنت داخل الشيفت بالفعل.",0xf1c40f)]});
+      if(status==="break"){
+        const bs=Number(await db.get("breakStart_"+userId))||now,ss=Number(await db.get("shiftStart_"+userId))||now;
+        await db.set("shiftStart_"+userId,ss+Math.max(0,now-bs));await db.set("status_"+userId,"working");await db.delete("breakStart_"+userId);await updateBoard();
+        return interaction.editReply({embeds:[responseEmbed("▶️ رجعت للشيفت","تم إنهاء الـ Break واستكمال وقت الشغل.",0x2ecc71)]});
       }
-
       await db.set("status_" + userId, "working");
       await db.set("shiftStart_" + userId, now);
       await db.delete("breakStart_" + userId);
@@ -502,6 +540,8 @@ client.on(Events.InteractionCreate, async interaction => {
       }
 
       if (status === "break") {
+        const bs=Number(await db.get("breakStart_"+userId))||now,ss=Number(await db.get("shiftStart_"+userId))||now;
+        await db.set("shiftStart_"+userId,ss+Math.max(0,now-bs));
         await db.set("status_" + userId, "working");
         await db.delete("breakStart_" + userId);
 
@@ -533,48 +573,12 @@ client.on(Events.InteractionCreate, async interaction => {
   }
 });
 
-async function removeOldCommandsAndLeaderboard() {
-  // Remove legacy global and server-specific slash commands.
-  await client.application.commands.set([]).catch(error => {
-    console.warn("Could not clear global slash commands:", error.message);
-  });
-
-  for (const guild of client.guilds.cache.values()) {
-    await guild.commands.set([]).catch(error => {
-      console.warn(
-        "Could not clear slash commands in guild " + guild.id + ":",
-        error.message
-      );
-    });
+async function registerLeaderboardCommand(){
+  const command=new SlashCommandBuilder().setName("leaderboard").setDescription("View staff attendance hours and rankings").toJSON();
+  for(const guild of client.guilds.cache.values()){
+    try{const existing=await guild.commands.fetch(),old=existing.find(c=>c.name==="leaderboard");if(old)await old.edit(command);else await guild.commands.create(command);}
+    catch(error){console.warn("Could not register leaderboard in guild "+guild.id+":",error.message);}
   }
-
-  // The old leaderboard panel is no longer part of this buttons-only bot.
-  const oldLeaderboardId = await db.get("leaderboardMessage");
-  if (oldLeaderboardId) {
-    const oldLeaderboardChannelId =
-      process.env.LEADERBOARD_CHANNEL_ID || "1504844722328440862";
-
-    const oldChannel = await client.channels
-      .fetch(oldLeaderboardChannelId)
-      .catch(() => null);
-
-    if (oldChannel && oldChannel.messages) {
-      const oldMessage = await oldChannel.messages
-        .fetch(oldLeaderboardId)
-        .catch(() => null);
-
-      if (oldMessage) {
-        await oldMessage.delete().catch(error => {
-          console.warn("Could not delete old leaderboard panel:", error.message);
-        });
-      }
-    }
-
-    await db.delete("leaderboardMessage");
-  }
-
-  await db.delete("leaderboardType");
-  await db.delete("leaderboardPeriod");
 }
 
 // ================= READY =================
@@ -590,7 +594,7 @@ client.once(Events.ClientReady, async readyClient => {
     return;
   }
 
-  await removeOldCommandsAndLeaderboard();
+  await registerLeaderboardCommand();
 
   try {
     await refreshKickStatus();
@@ -605,22 +609,11 @@ client.once(Events.ClientReady, async readyClient => {
     console.error("The bot will retry creating the panel automatically.");
   }
 
-  setInterval(async () => {
-    try {
-      await refreshKickStatus();
-    } catch (error) {
-      console.error("Kick status check failed:", error.message);
-    }
-
-    if (!statusMessage) {
-      try {
-        await createOrUpdatePanel();
-      } catch (error) {
-        console.error("Attendance panel retry failed:", error.message);
-      }
-    }
-  }, KICK_API_POLL_MS);
-
+  setInterval(async()=>{
+    try{await refreshKickStatus();}catch(error){console.error("Kick status check failed:",error.message);}
+    if(!statusMessage){try{await createOrUpdatePanel();}catch(error){console.error("Attendance panel retry failed:",error.message);}}
+  },KICK_API_POLL_MS);
+  setInterval(()=>refreshLeaderboardMessages().catch(error=>console.error("Leaderboard auto-refresh failed:",error.message)),60000);
   console.log("Attendance system startup completed.");
 });
 
