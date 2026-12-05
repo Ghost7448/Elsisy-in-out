@@ -210,7 +210,35 @@ function buildLeaderboardButtons(page,count){const pages=Math.max(1,Math.ceil(co
   new ButtonBuilder().setCustomId("leaderboard_next:"+page).setLabel("Next").setEmoji("▶️").setStyle(ButtonStyle.Secondary).setDisabled(page>=pages-1),
   new ButtonBuilder().setCustomId("leaderboard_refresh:"+page).setLabel("Refresh").setEmoji("🔄").setStyle(ButtonStyle.Secondary));}
 const leaderboardMessages=new Map();
-async function refreshLeaderboardMessages(){if(!leaderboardMessages.size)return;const entries=await getLeaderboardEntries();for(const [id,item] of leaderboardMessages){const pages=Math.max(1,Math.ceil(entries.length/10));item.page=Math.min(item.page,pages-1);try{await item.message.edit({embeds:[buildLeaderboardEmbed(entries,item.page)],components:[buildLeaderboardButtons(item.page,entries.length)]});}catch(error){leaderboardMessages.delete(id);console.warn("Removed unavailable leaderboard message:",error.message);}}}
+async function refreshLeaderboardMessages(){
+  if(!leaderboardMessages.size)return;
+
+  // Read the latest data before editing any leaderboard message.
+  // If the database is temporarily unavailable, leave every message untouched.
+  const entries=await getLeaderboardEntries();
+
+  for(const [id,item] of leaderboardMessages){
+    const pages=Math.max(1,Math.ceil(entries.length/10));
+    const page=Math.min(item.page,pages-1);
+
+    try{
+      await item.message.edit({
+        embeds:[buildLeaderboardEmbed(entries,page)],
+        components:[buildLeaderboardButtons(page,entries.length)]
+      });
+      item.page=page;
+    }catch(error){
+      // Do not stop tracking a leaderboard because of a temporary Discord/API error.
+      // Remove it only when Discord confirms that the message no longer exists.
+      if(Number(error.code)===10008){
+        leaderboardMessages.delete(id);
+        console.warn("Leaderboard message no longer exists; stopped tracking it:",error.message);
+      }else{
+        console.warn("Leaderboard auto-refresh failed; will retry next cycle:",error.message);
+      }
+    }
+  }
+}
 
 function formatMemberList(userIds) {
   if (!userIds.length) return "لا يوجد";
