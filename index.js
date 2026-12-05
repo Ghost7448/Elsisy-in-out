@@ -460,8 +460,19 @@ function responseEmbed(title, description, color) {
 client.on(Events.InteractionCreate, async interaction => {
   if(interaction.isChatInputCommand()&&interaction.commandName==="leaderboard"){
     await interaction.deferReply();
-    try{const entries=await getLeaderboardEntries();const message=await interaction.editReply({embeds:[buildLeaderboardEmbed(entries,0)],components:[buildLeaderboardButtons(0,entries.length)]});leaderboardMessages.set(message.id,{message,page:0});}
-    catch(error){console.error("Leaderboard command failed:",error);await interaction.editReply("حصل خطأ أثناء تحميل الـ Leaderboard.");}
+    try{
+      const entries=await getLeaderboardEntries();
+      // Never publish an empty result that could be mistaken for a cleared leaderboard.
+      if(entries.length===0){
+        await interaction.editReply("⚠️ مفيش بيانات حضور متاحة حاليًا. أي Leaderboard موجود بالفعل هيفضل زي ما هو.");
+        return;
+      }
+      const message=await interaction.editReply({embeds:[buildLeaderboardEmbed(entries,0)],components:[buildLeaderboardButtons(0,entries.length)]});
+      leaderboardMessages.set(message.id,{message,page:0});
+    }catch(error){
+      console.error("Leaderboard command failed:",error);
+      await interaction.editReply("حصل خطأ أثناء تحميل الـ Leaderboard.");
+    }
     return;
   }
   if(!interaction.isButton())return;
@@ -762,7 +773,9 @@ client.once(Events.ClientReady, async readyClient => {
     try{await refreshKickStatus();}catch(error){console.error("Kick status check failed:",error.message);}
     if(!statusMessage){try{await createOrUpdatePanel();}catch(error){console.error("Attendance panel retry failed:",error.message);}}
   },KICK_API_POLL_MS);
-  setInterval(()=>refreshLeaderboardMessages().catch(error=>console.error("Leaderboard auto-refresh failed:",error.message)),60000);
+  // Leaderboard messages are intentionally NOT edited automatically.
+  // This prevents background refreshes from replacing a posted embed.
+  // Use the Refresh button for a deliberate manual update.
   console.log("Attendance system startup completed.");
 });
 
