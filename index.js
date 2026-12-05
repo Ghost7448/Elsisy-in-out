@@ -218,6 +218,12 @@ async function refreshLeaderboardMessages(){
   // If the database is temporarily unavailable, leave every message untouched.
   const entries=await getLeaderboardEntries();
 
+  // Never overwrite an already populated leaderboard with an empty result.
+  if(entries.length===0){
+    console.warn("Leaderboard auto-refresh skipped: database returned zero entries; existing messages were preserved.");
+    return;
+  }
+
   for(const [id,item] of leaderboardMessages){
     const pages=Math.max(1,Math.ceil(entries.length/10));
     const page=Math.min(item.page,pages-1);
@@ -476,6 +482,16 @@ client.on(Events.InteractionCreate, async interaction => {
 
       // Do not touch the Discord message unless the database read succeeds.
       const entries=await getLeaderboardEntries();
+
+      // A zero-row result must not erase a leaderboard that already has content.
+      if(entries.length===0){
+        const existingDescription=interaction.message.embeds?.[0]?.description || "";
+        const isAlreadyEmpty=existingDescription==="لسه مفيش ساعات حضور مسجلة.";
+        if(!isAlreadyEmpty){
+          throw new Error("Refresh returned zero leaderboard entries; existing leaderboard was preserved.");
+        }
+      }
+
       const pages=Math.max(1,Math.ceil(entries.length/10));
       const page=action==="leaderboard_refresh"
         ? Math.min(currentPage,pages-1)
