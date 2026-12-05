@@ -3,1722 +3,552 @@ require("dotenv").config();
 const {
   Client,
   GatewayIntentBits,
+  Events,
   ActionRowBuilder,
   ButtonBuilder,
   ButtonStyle,
-  Events,
   EmbedBuilder
 } = require("discord.js");
 
 const db = require("./database");
-const moment = require("moment-timezone");
-let leaderboardPeriod = null;
-// ================= TIME =================
-
-// السبت بداية الأسبوع
-moment.updateLocale("en", {
-  week: {
-    dow: 6
-  }
-});
-
-function getWeekKey() {
-
-  return moment()
-    .tz("Africa/Cairo")
-    .format("GGGG-[w]WW");
-}
-
-function getMonthKey() {
-
-  return moment()
-    .tz("Africa/Cairo")
-    .format("YYYY-MM");
-}
 
 // ================= CONFIG =================
 
-const LOG_CHANNEL = "1503153340949991484";
-const SHIFT_CHANNEL = "1503153290928717990";
-const LEADERBOARD_CHANNEL = "1504844722328440862";
+const DISCORD_TOKEN = process.env.TOKEN || process.env.DISCORD_TOKEN;
+const SHIFT_CHANNEL_ID =
+  process.env.SHIFT_CHANNEL_ID || "1503153290928717990";
 
-const ADMIN_ROLES = [
-  "1503153040805466142",
-  "1503153946867404800",
-  "1503154031047082074",
-  "1503154102102790224",
-  "1503154140476604476",
-  "1503154181287186452",
-  "1503154251667345510",
-  "1503154330704937010",
-  "1503154427044040725",
- 
-];
+const KICK_USERNAME = (
+  process.env.KICK_USERNAME ||
+  process.env.KICK_CHANNEL ||
+  ""
+).trim().replace(/^@/, "").replace(/^https?:\/\/(www\.)?kick\.com\//i, "").replace(/\/$/, "").toLowerCase();
 
-// ================= VARIABLES =================
+const KICK_CLIENT_ID = process.env.KICK_CLIENT_ID;
+const KICK_CLIENT_SECRET = process.env.KICK_CLIENT_SECRET;
+const KICK_API_POLL_MS = Math.max(
+  15000,
+  Number(process.env.KICK_API_POLL_MS) || 30000
+);
 
-let statusMessage;
-let leaderboardMessage;
-let leaderboardType = "alltime";
+if (!DISCORD_TOKEN) {
+  throw new Error("Missing TOKEN (or DISCORD_TOKEN) environment variable.");
+}
+
+if (!KICK_USERNAME || !KICK_CLIENT_ID || !KICK_CLIENT_SECRET) {
+  throw new Error(
+    "Missing Kick settings. Set KICK_USERNAME, KICK_CLIENT_ID and KICK_CLIENT_SECRET."
+  );
+}
 
 // ================= CLIENT =================
 
 const client = new Client({
-  intents: [
-    GatewayIntentBits.Guilds,
-    GatewayIntentBits.GuildMembers,
-    GatewayIntentBits.GuildPresences,
-    GatewayIntentBits.GuildMessages,
-    GatewayIntentBits.MessageContent
-  ]
+  intents: [GatewayIntentBits.Guilds]
 });
 
-// ================= STATUS PANEL =================
+let statusMessage = null;
+let kickAccessToken = null;
+let kickTokenExpiresAt = 0;
+let kickLive = false;
+let kickStatusKnown = false;
+let kickCheckPromise = null;
 
-async function generateEmbed() {
+// ================= KICK API =================
 
+async function getKickAccessToken() {
+  if (kickAccessToken && Date.now() < kickTokenExpiresAt) {
+    return kickAccessToken;
+  }
+
+  const body = new URLSearchParams({
+    grant_type: "client_credentials",
+    client_id: KICK_CLIENT_ID,
+    client_secret: KICK_CLIENT_SECRET
+  });
+
+  const response = await fetch("https://id.kick.com/oauth/token", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/x-www-form-urlencoded"
+    },
+    body
+  });
+
+  const data = await response.json().catch(() => ({}));
+
+  if (!response.ok || !data.access_token) {
+    throw new Error(
+      "Kick OAuth failed (" + response.status + "): " +
+      (data.error_description || data.message || data.error || "Unknown error")
+    );
+  }
+
+  kickAccessToken = data.access_token;
+  const expiresIn = Number(data.expires_in) || 3600;
+  kickTokenExpiresAt = Date.now() + Math.max(60, expiresIn - 120) * 1000;
+
+  return kickAccessToken;
+}
+
+async function kickApiRequest(url, retry = true) {
+  const token = await getKickAccessToken();
+
+  const response = await fetch(url, {
+    headers: {
+      Authorization: "Bearer " + token,
+      Accept: "application/json"
+    }
+  });
+
+  if (response.status === 401 && retry) {
+    kickAccessToken = null;
+    kickTokenExpiresAt = 0;
+    return kickApiRequest(url, false);
+  }
+
+  const data = await response.json().catch(() => ({}));
+
+  if (!response.ok) {
+    throw new Error(
+      "Kick API failed (" + response.status + "): " +
+      (data.message || data.error || "Unknown error")
+    );
+  }
+
+  return data;
+}
+
+async function fetchKickLiveStatus() {
+  const url =
+    "https://api.kick.com/public/v1/channels?slug=" +
+    encodeURIComponent(KICK_USERNAME);
+
+  const result = await kickApiRequest(url);
+  const channel = Array.isArray(result.data) ? result.data[0] : null;
+
+  if (!channel) {
+    throw new Error(
+      "Kick channel not found for username: " + KICK_USERNAME
+    );
+  }
+
+  return Boolean(channel.stream && channel.stream.is_live === true);
+}
+
+// ================= ATTENDANCE STATE =================
+
+async function getAttendanceLists() {
   const all = await db.all();
 
-  const working = [];
-  const off = [];
+  const lists = {
+    working: [],
+    off: [],
+    break: []
+  };
 
-  for (const d of all) {
+  for (const item of all) {
+    if (!item.id.startsWith("status_")) continue;
 
-    if (!d.id.startsWith("status_")) continue;
+    const userId = item.id.slice("status_".length);
 
-    const id = d.id.replace("status_", "");
-
-    if (d.value === "working") {
-
-      working.push(`<@${id}>`);
-    }
-
-    else {
-
-      off.push(`<@${id}>`);
+    if (item.value === "working") {
+      lists.working.push(userId);
+    } else if (item.value === "break") {
+      lists.break.push(userId);
+    } else {
+      // OUT contains only members who have a saved attendance status.
+      // A status key is created the first time a member clocks in.
+      lists.off.push(userId);
     }
   }
 
+  return lists;
+}
+
+function formatMemberList(userIds) {
+  if (!userIds.length) return "لا يوجد";
+
+  const lines = userIds.map(id => "<@" + id + ">");
+  let value = lines.join("\n");
+
+  if (value.length > 1000) {
+    value = value.slice(0, 990) + "\n…";
+  }
+
+  return value;
+}
+
+function buildAttendanceEmbed(lists) {
+  const statusText = !kickStatusKnown
+    ? "⚪ جاري التحقق من حالة اللايف..."
+    : kickLive
+      ? "🟢 LIVE"
+      : "🔴 OFFLINE";
+
   return new EmbedBuilder()
-
-    .setTitle("📊 Staff Status - Kayan CFW")
-
-    .setColor(0x2f3136)
-
+    .setColor(kickLive && kickStatusKnown ? 0x2ecc71 : 0xe74c3c)
+    .setTitle("📋 Staff Attendance")
+    .setDescription(
+      statusText + "\n" +
+      "القناة: https://kick.com/" + KICK_USERNAME
+    )
     .addFields(
-
       {
-        name: `🟢 On Duty (${working.length})`,
-        value:
-          working.length
-            ? working.join("\n")
-            : "لا يوجد"
+        name: "🟢 IN (" + lists.working.length + ")",
+        value: formatMemberList(lists.working),
+        inline: true
       },
-
       {
-        name: `🔴 Off Duty (${off.length})`,
-        value:
-          off.length
-            ? off.join("\n")
-            : "لا يوجد"
+        name: "🔴 OUT (" + lists.off.length + ")",
+        value: formatMemberList(lists.off),
+        inline: true
+      },
+      {
+        name: "🟡 BREAK (" + lists.break.length + ")",
+        value: formatMemberList(lists.break),
+        inline: true
       }
     )
-
+    .setFooter({ text: "Attendance updates automatically" })
     .setTimestamp();
 }
 
-// ================= LEADERBOARD =================
+function buildButtons() {
+  const disabled = !kickStatusKnown || !kickLive;
 
-async function generateLeaderboard(
-  type = "alltime",
-  period = null
-) {
+  return new ActionRowBuilder().addComponents(
+    new ButtonBuilder()
+      .setCustomId("attendance_clock_in")
+      .setLabel("Clock In")
+      .setEmoji("📥")
+      .setStyle(ButtonStyle.Success)
+      .setDisabled(disabled),
 
-  let title = "🏆 All Time Leaderboard";
+    new ButtonBuilder()
+      .setCustomId("attendance_clock_out")
+      .setLabel("Clock Out")
+      .setEmoji("📤")
+      .setStyle(ButtonStyle.Danger)
+      .setDisabled(disabled),
 
-  let prefix = "alltime_";
-
-  // ===== WEEK =====
-
-  if (type === "week") {
-
-    const week =
-      period || getWeekKey();
-
-    title =
-      `📅 Weekly Leaderboard\n${week}`;
-
-    prefix =
-      `weekly_${week}_`;
-  }
-
-  // ===== MONTH =====
-
-  else if (type === "month") {
-
-    const month =
-      period || getMonthKey();
-
-    title =
-      `🗓️ Monthly Leaderboard\n${month}`;
-
-    prefix =
-      `monthly_${month}_`;
-  }
-
-  const all =
-    await db.all();
-
-  const users = all
-
-    .filter(x =>
-      x.id.startsWith(prefix)
-    )
-
-    .map(x => ({
-
-      id:
-        x.id.replace(prefix, ""),
-
-      value:
-        x.value
-    }))
-
-    .sort((a, b) =>
-      b.value - a.value
-    )
-
-  let desc = "";
-
-  if (!users.length) {
-
-    desc =
-      "❌ لا يوجد بيانات";
-  }
-
-  else {
-
-    users.forEach((u, i) => {
-
-      const hours =
-        Math.floor(u.value / 60);
-
-      const minutes =
-        u.value % 60;
-
-      let medal = "▫️";
-
-      if (i === 0) medal = "🥇";
-      if (i === 1) medal = "🥈";
-      if (i === 2) medal = "🥉";
-
-      desc +=
-`${medal} **#${i + 1}** <@${u.id}>
-⏱️ ${hours}h ${minutes}m
-
-`;
-    });
-  }
-
-  return new EmbedBuilder()
-
-    .setColor("#ffe600")
-
-    .setTitle(title)
-
-    .setDescription(desc)
-
-    .setFooter({
-
-      text:
-        `Updated • ${moment()
-          .tz("Africa/Cairo")
-          .format("hh:mm A")}`
-    })
-
-    .setTimestamp();
-}
-
-// ================= HELPERS =================
-
-function isInKayan(member) {
-
-  const activities =
-    member.presence?.activities || [];
-
-  return activities.some(a => {
-
-    const name =
-      (a.name || "").toLowerCase();
-
-    const state =
-      (a.state || "").toLowerCase();
-
-    const details =
-      (a.details || "").toLowerCase();
-
-    const all =
-      `${name} ${state} ${details}`;
-
-    return all.includes("kayan cfw");
-  });
+    new ButtonBuilder()
+      .setCustomId("attendance_break")
+      .setLabel("Break / Resume")
+      .setEmoji("☕")
+      .setStyle(ButtonStyle.Secondary)
+      .setDisabled(disabled)
+  );
 }
 
 async function updateBoard() {
-
   if (!statusMessage) return;
 
-  statusMessage =
-    await statusMessage.fetch();
+  const lists = await getAttendanceLists();
 
   await statusMessage.edit({
-
-    embeds: [
-      await generateEmbed()
-    ]
+    embeds: [buildAttendanceEmbed(lists)],
+    components: [buildButtons()]
   });
 }
 
-async function updateLeaderboard() {
-
-  if (!leaderboardMessage)
-    return;
-
-  leaderboardMessage =
-    await leaderboardMessage.fetch();
-
-  const leaderboardRow =
-    new ActionRowBuilder()
-
-      .addComponents(
-
-        new ButtonBuilder()
-
-          .setCustomId("lb_alltime")
-
-          .setLabel("All Time")
-
-          .setStyle(
-            ButtonStyle.Secondary
-          ),
-
-        new ButtonBuilder()
-
-          .setCustomId("lb_week")
-
-          .setLabel("Weekly")
-
-          .setStyle(
-            ButtonStyle.Secondary
-          ),
-
-        new ButtonBuilder()
-
-          .setCustomId("lb_month")
-
-          .setLabel("Monthly")
-
-          .setStyle(
-            ButtonStyle.Secondary
-          )
-      );
-
-  const navRow =
-  new ActionRowBuilder()
-
-    .addComponents(
-
-      new ButtonBuilder()
-
-        .setCustomId("prev")
-
-        .setLabel("⬅️")
-
-        .setStyle(
-          ButtonStyle.Secondary
-        ),
-
-      new ButtonBuilder()
-
-        .setCustomId("current")
-
-        .setLabel("Current")
-
-        .setStyle(
-          ButtonStyle.Secondary
-        ),
-
-      new ButtonBuilder()
-
-        .setCustomId("next")
-
-        .setLabel("➡️")
-
-        .setStyle(
-          ButtonStyle.Secondary
-        )
-    );
-await db.set(
-  "leaderboardType",
-  leaderboardType
-);
-
-await db.set(
-  "leaderboardPeriod",
-  leaderboardPeriod
-);
-  await leaderboardMessage.edit({
-
-    embeds: [
-
-      await generateLeaderboard(
-        leaderboardType,
-        leaderboardPeriod
-      )
-    ],
-
-    components: [
-      leaderboardRow,
-      navRow
-    ]
-  });
+async function closeAttendanceSession(userId) {
+  await db.set("status_" + userId, "off");
+  await db.delete("shiftStart_" + userId);
+  await db.delete("breakStart_" + userId);
 }
 
-// ================= READY =================
+async function clockOutEveryone() {
+  const all = await db.all();
+  let changed = false;
 
-client.once("clientReady", async () => {
+  for (const item of all) {
+    if (!item.id.startsWith("status_")) continue;
 
-  console.log(`${client.user.tag} جاهز`);
-  leaderboardType =
-  await db.get(
-    "leaderboardType"
-  ) || "alltime";
+    if (item.value !== "working" && item.value !== "break") {
+      continue;
+    }
 
-leaderboardPeriod =
-  await db.get(
-    "leaderboardPeriod"
-  ) || null;
+    const userId = item.id.slice("status_".length);
+    await closeAttendanceSession(userId);
+    changed = true;
+  }
 
+  return changed;
+}
 
-  const shiftChannel =
-  await client.channels.fetch(
-    SHIFT_CHANNEL
-  );
+// ================= LIVE STATUS =================
 
-const leaderboardChannel =
-  await client.channels.fetch(
-    LEADERBOARD_CHANNEL
-  );
+async function refreshKickStatus() {
+  if (kickCheckPromise) return kickCheckPromise;
 
-  // ===== PANEL =====
-
-  const panelRow =
-    new ActionRowBuilder()
-
-      .addComponents(
-
-        new ButtonBuilder()
-
-          .setCustomId("in")
-
-          .setLabel("Clock In")
-
-          .setStyle(ButtonStyle.Success),
-
-        new ButtonBuilder()
-
-          .setCustomId("out")
-
-          .setLabel("Clock Out")
-
-          .setStyle(ButtonStyle.Danger)
-      );
-
-  const savedPanel =
-    await db.get("panelMessage");
-
-  if (savedPanel) {
-
+  kickCheckPromise = (async () => {
     try {
+      const previousKnown = kickStatusKnown;
+      const previousLive = kickLive;
+      const currentLive = await fetchKickLiveStatus();
 
-      statusMessage =
-        await shiftChannel.messages.fetch(
-          savedPanel
-        );
+      kickStatusKnown = true;
+      kickLive = currentLive;
 
-      await statusMessage.edit({
+      let boardChanged =
+        !previousKnown || previousLive !== currentLive;
 
-        embeds: [
-          await generateEmbed()
-        ],
+      if (!currentLive) {
+        const closedSessions = await clockOutEveryone();
+        if (closedSessions) boardChanged = true;
+      }
 
-        components: [panelRow]
-      });
+      if (boardChanged) {
+        await updateBoard();
+      }
 
-      console.log("✅ Panel Updated");
+      return currentLive;
+    } catch (error) {
+      const shouldUpdateBoard = kickStatusKnown || kickLive;
+
+      kickStatusKnown = false;
+
+      if (shouldUpdateBoard) {
+        await updateBoard().catch(() => {});
+      }
+
+      throw error;
+    } finally {
+      kickCheckPromise = null;
     }
+  })();
 
-    catch {
+  return kickCheckPromise;
+}
 
-      statusMessage =
-        await shiftChannel.send({
+// ================= PANEL =================
 
-          embeds: [
-            await generateEmbed()
-          ],
+async function createOrUpdatePanel() {
+  const channel = await client.channels.fetch(SHIFT_CHANNEL_ID);
 
-          components: [panelRow]
-        });
-
-      await db.set(
-        "panelMessage",
-        statusMessage.id
-      );
-
-      console.log("✅ New Panel Created");
-    }
+  if (!channel || !channel.isTextBased() || !channel.messages) {
+    throw new Error(
+      "SHIFT_CHANNEL_ID is invalid or the bot cannot access the channel."
+    );
   }
 
-  else {
+  const savedMessageId = await db.get("panelMessage");
 
-    statusMessage =
-      await shiftChannel.send({
-
-        embeds: [
-          await generateEmbed()
-        ],
-
-        components: [panelRow]
-      });
-
-    await db.set(
-      "panelMessage",
-      statusMessage.id
-    );
-
-    console.log("✅ Panel Created");
-  }
-
-  // ===== LEADERBOARD =====
-
-  const leaderboardRow =
-    new ActionRowBuilder()
-
-      .addComponents(
-
-        new ButtonBuilder()
-
-          .setCustomId("lb_alltime")
-
-          .setLabel("All Time")
-
-          .setStyle(ButtonStyle.Secondary),
-
-        new ButtonBuilder()
-
-          .setCustomId("lb_week")
-
-          .setLabel("Weekly")
-
-          .setStyle(ButtonStyle.Secondary),
-
-        new ButtonBuilder()
-
-          .setCustomId("lb_month")
-
-          .setLabel("Monthly")
-
-          .setStyle(ButtonStyle.Secondary)
-      );
-
-  const savedLeaderboard =
-    await db.get(
-      "leaderboardMessage"
-    );
-
-  if (savedLeaderboard) {
-
+  if (savedMessageId) {
     try {
-
-      leaderboardMessage =
-        await leaderboardChannel.messages.fetch(
-          savedLeaderboard
-        );
-
-      await leaderboardMessage.edit({
-
-        embeds: [
-          await generateLeaderboard(
-            leaderboardType
-          )
-        ],
-
-        components: [leaderboardRow]
-      });
-
-      console.log(
-        "✅ Leaderboard Updated"
-      );
-    }
-
-    catch {
-
-      leaderboardMessage =
-        await leaderboardChannel.send({
-
-          embeds: [
-            await generateLeaderboard(
-              leaderboardType
-            )
-          ],
-
-          components: [leaderboardRow]
-        });
-
-      await db.set(
-        "leaderboardMessage",
-        leaderboardMessage.id
-      );
-
-      console.log(
-        "✅ New Leaderboard Created"
-      );
-    }
-  }
-
-  else {
-
-    leaderboardMessage =
-      await leaderboardChannel.send({
-
-        embeds: [
-          await generateLeaderboard(
-            leaderboardType
-          )
-        ],
-
-        components: [leaderboardRow]
-      });
-
-    await db.set(
-      "leaderboardMessage",
-      leaderboardMessage.id
-    );
-
-    console.log(
-      "✅ Leaderboard Created"
-    );
-   
-  } await updateLeaderboard();
-});
-
-// ================= AUTO CLOCK OUT =================
-
-client.on(
-  "presenceUpdate",
-  async (oldPresence, newPresence) => {
-
-    const userId =
-      newPresence.userId;
-
-    const status =
-      await db.get(
-        `status_${userId}`
-      );
-
-    if (status !== "working")
+      statusMessage = await channel.messages.fetch(savedMessageId);
+      await updateBoard();
+      console.log("Attendance panel updated.");
       return;
+    } catch {
+      console.log("Saved panel was not found. Creating a new one.");
+    }
+  }
 
-    const member =
-      newPresence.member;
+  const lists = await getAttendanceLists();
 
-    if (!isInKayan(member)) {
+  statusMessage = await channel.send({
+    embeds: [buildAttendanceEmbed(lists)],
+    components: [buildButtons()]
+  });
 
-      const start =
-        await db.get(
-          `shiftStart_${userId}`
-        );
+  await db.set("panelMessage", statusMessage.id);
+  console.log("Attendance panel created.");
+}
 
-      if (!start) return;
+// ================= BUTTON INTERACTIONS =================
 
-      const total =
-        Date.now() - start;
+function responseEmbed(title, description, color) {
+  return new EmbedBuilder()
+    .setColor(color)
+    .setTitle(title)
+    .setDescription(description)
+    .setTimestamp();
+}
 
-      const totalMinutes =
-        Math.floor(total / 60000);
+client.on(Events.InteractionCreate, async interaction => {
+  if (!interaction.isButton()) return;
 
-      const hours =
-        Math.floor(totalMinutes / 60);
+  const validButtons = [
+    "attendance_clock_in",
+    "attendance_clock_out",
+    "attendance_break"
+  ];
 
-      const minutes =
-        totalMinutes % 60;
+  if (!validButtons.includes(interaction.customId)) return;
 
-      await db.set(
-        `status_${userId}`,
-        "off"
-      );
+  await interaction.deferReply({ ephemeral: true });
 
-      await db.delete(
-        `shiftStart_${userId}`
-      );
+  try {
+    const live = await refreshKickStatus();
 
-      const embed =
-        new EmbedBuilder()
-
-          .setColor("Red")
-
-          .setTitle(
-            "⛔ Auto Clock Out"
+    if (!live) {
+      return interaction.editReply({
+        embeds: [
+          responseEmbed(
+            "🔴 اللايف مقفول",
+            "أزرار الحضور بتشتغل وقت ما قناة Kick تكون Live فقط.",
+            0xe74c3c
           )
+        ]
+      });
+    }
 
-          .addFields(
+    const userId = interaction.user.id;
+    const status = await db.get("status_" + userId) || "off";
+    const now = Date.now();
 
-            {
-              name: "👤 المستخدم",
-              value: `<@${userId}>`
-            },
-
-            {
-              name: "⏱️ Work Time",
-              value:
-                `${hours}h ${minutes}m`
-            },
-
-            {
-              name: "📡 السبب",
-              value:
-                "خرج من KayanCFW"
-            }
-          )
-
-          .setTimestamp();
-
-      client.channels.cache
-        .get(LOG_CHANNEL)
-        ?.send({
-          embeds: [embed]
+    // CLOCK IN
+    if (interaction.customId === "attendance_clock_in") {
+      if (status === "working" || status === "break") {
+        return interaction.editReply({
+          embeds: [
+            responseEmbed(
+              "⚠️ أنت مسجل بالفعل",
+              status === "break"
+                ? "أنت في فترة Break حاليًا."
+                : "أنت داخل الشيفت بالفعل.",
+              0xf1c40f
+            )
+          ]
         });
+      }
+
+      await db.set("status_" + userId, "working");
+      await db.set("shiftStart_" + userId, now);
+      await db.delete("breakStart_" + userId);
 
       await updateBoard();
 
-      await updateLeaderboard();
+      const liveUrl = "https://kick.com/" + KICK_USERNAME;
+
+      return interaction.editReply({
+        embeds: [
+          responseEmbed(
+            "✅ تم تسجيل دخولك بنجاح!",
+            "يلا على اللايف!\n[اضغط هنا للدخول إلى البث](" + liveUrl + ")",
+            0x2ecc71
+          )
+        ]
+      });
     }
-  }
-);
 
-// ================= BUTTONS =================
+    // CLOCK OUT
+    if (interaction.customId === "attendance_clock_out") {
+      if (status !== "working" && status !== "break") {
+        return interaction.editReply({
+          embeds: [
+            responseEmbed(
+              "⚠️ أنت مش داخل شيفت",
+              "لازم تعمل Clock In الأول.",
+              0xf1c40f
+            )
+          ]
+        });
+      }
 
-client.on(
-  Events.InteractionCreate,
-  async (interaction) => {
+      await closeAttendanceSession(userId);
+      await updateBoard();
 
-    if (!interaction.isButton())
-      return;
-
-
-    // leaderboard buttons
-
-if (
-  interaction.customId.startsWith("lb_") ||
-  interaction.customId === "prev" ||
-  interaction.customId === "next" ||
-  interaction.customId === "current"
-) {
-
-  await interaction.deferUpdate();
-}
-
-// clock buttons
-
-else {
-
-  await interaction.deferReply({
-    ephemeral: true
-  });
-}
-
-
-    const userId =
-      interaction.user.id;
-
-    const status =
-      await db.get(
-        `status_${userId}`
-      );
-      const currentWeek =
-  getWeekKey();
-
-const currentMonth =
-  getMonthKey();
-
-    // ===== LEADERBOARD =====
-
-    // ===== ALLTIME =====
-
-if (
-  interaction.customId ===
-  "lb_alltime"
-) {
-
-  leaderboardType =
-    "alltime";
-
-  leaderboardPeriod =
-    null;
-
-  await updateLeaderboard();
-
- return;
-}
-
-// ===== WEEK =====
-
-if (
-  interaction.customId ===
-  "lb_week"
-) {
-
-  leaderboardType =
-    "week";
-
-  leaderboardPeriod =
-    currentWeek;
-
-  await updateLeaderboard();
-
-  return;
-}
-
-// ===== MONTH =====
-
-if (
-  interaction.customId ===
-  "lb_month"
-) {
-
-  leaderboardType =
-    "month";
-
-  leaderboardPeriod =
-    currentMonth;
-
-  await updateLeaderboard();
-
-  return;
-}
-
-// ===== PREV =====
-
-if (
-  interaction.customId ===
-  "prev"
-) {
-
-  if (
-    leaderboardType ===
-    "week"
-  ) {
-
-    const current =
-      moment(
-        leaderboardPeriod,
-        "GGGG-[w]WW"
-      );
-
-    current.subtract(
-      1,
-      "week"
-    );
-
-    leaderboardPeriod =
-      current.format(
-        "GGGG-[w]WW"
-      );
-  }
-
-  else if (
-    leaderboardType ===
-    "month"
-  ) {
-
-    const current =
-      moment(
-        leaderboardPeriod,
-        "YYYY-MM"
-      );
-
-    current.subtract(
-      1,
-      "month"
-    );
-
-    leaderboardPeriod =
-      current.format(
-        "YYYY-MM"
-      );
-  }
-
-  await updateLeaderboard();
-
-return;
-}
-
-// ===== CURRENT =====
-
-if (
-  interaction.customId ===
-  "current"
-) {
-
-  if (
-    leaderboardType ===
-    "week"
-  ) {
-
-    leaderboardPeriod =
-      currentWeek;
-  }
-
-  else if (
-    leaderboardType ===
-    "month"
-  ) {
-
-    leaderboardPeriod =
-      currentMonth;
-  }
-
-  await updateLeaderboard();
-
-return;
-}
-
-// ===== NEXT =====
-
-if (
-  interaction.customId ===
-  "next"
-) {
-
-  // ===== WEEK =====
-
-  if (
-    leaderboardType ===
-    "week"
-  ) {
-
-    const current =
-      moment(
-        leaderboardPeriod,
-        "GGGG-[w]WW"
-      );
-
-    current.add(
-      1,
-      "week"
-    );
-
-    const next =
-      current.format(
-        "GGGG-[w]WW"
-      );
-
-    // منع المستقبل
-
-    if (
-      next <= currentWeek
-    ) {
-
-      leaderboardPeriod =
-        next;
+      return interaction.editReply({
+        embeds: [
+          responseEmbed(
+            "📤 تم تسجيل خروجك",
+            "تم تحويل حالتك إلى OUT بنجاح.",
+            0xe74c3c
+          )
+        ]
+      });
     }
-  }
 
-  // ===== MONTH =====
-
-  else if (
-    leaderboardType ===
-    "month"
-  ) {
-
-    const current =
-      moment(
-        leaderboardPeriod,
-        "YYYY-MM"
-      );
-
-    current.add(
-      1,
-      "month"
-    );
-
-    const next =
-      current.format(
-        "YYYY-MM"
-      );
-
-    // منع المستقبل
-
-    if (
-      next <= currentMonth
-    ) {
-
-      leaderboardPeriod =
-        next;
-    }
-  }
-
-  await updateLeaderboard();
-
-return;
-}
-
-    // ===== CLOCK IN =====
-
-    if (
-      interaction.customId ===
-      "in"
-    ) {
-
-      const member =
-        interaction.member;
-
-      if (!isInKayan(member)) {
-
-return interaction.followUp({
-  content:
-`❌ الديسكورد مش قاري إنك جوه سيرفر KayanCFW!
-
-⚠️ عشان تتحل:
-• لازم تكون داخل FiveM فعلاً في السيرفر
-• اقفل Medal Rich Presence لو شغال
-• خليك Online مش Invisible
-• فعل Activity Privacy في Discord`,
-  ephemeral: true
-});
+    // BREAK TOGGLE
+    if (interaction.customId === "attendance_break") {
+      if (status === "off") {
+        return interaction.editReply({
+          embeds: [
+            responseEmbed(
+              "⚠️ مش داخل شيفت",
+              "اعمل Clock In الأول عشان تقدر تبدأ Break.",
+              0xf1c40f
+            )
+          ]
+        });
       }
 
       if (status === "working") {
+        await db.set("status_" + userId, "break");
+        await db.set("breakStart_" + userId, now);
 
-        return interaction.followUp({
-          content:
-            "❌ أنت داخل شيفت بالفعل"
-         ,ephemeral: true
-          });
-      }
+        await updateBoard();
 
-      const now = new Date();
-
-      await db.set(
-        `status_${userId}`,
-        "working"
-      );
-
-      await db.set(
-        `shiftStart_${userId}`,
-        now.getTime()
-      );
-
-      const embed =
-        new EmbedBuilder()
-
-          .setColor("Green")
-
-          .setTitle("📥 Clocked In")
-
-          .addFields({
-
-            name: "👤 المستخدم",
-
-            value: `<@${userId}>`
-          })
-
-          .setTimestamp();
-
-      client.channels.cache
-        .get(LOG_CHANNEL)
-        ?.send({
-          embeds: [embed]
+        return interaction.editReply({
+          embeds: [
+            responseEmbed(
+              "☕ بدأت فترة الـ Break",
+              "لما تخلص اضغط زر Break / Resume تاني.",
+              0xf1c40f
+            )
+          ]
         });
-
-      await updateBoard();
-
-      await updateLeaderboard();
-
-      return interaction.followUp({
-        content: "✅ دخلت شيفت"
-      ,ephemeral: true});
-    }
-
-    // ===== CLOCK OUT =====
-
-    if (
-      interaction.customId ===
-      "out"
-    ) {
-
-      if (
-        !status ||
-        status === "off"
-      ) {
-
-        return interaction.followUp({
-          content:
-            "❌ مش داخل شيفت"
-        ,ephemeral: true});
       }
 
-      const start =
-        await db.get(
-          `shiftStart_${userId}`
-        );
+      if (status === "break") {
+        await db.set("status_" + userId, "working");
+        await db.delete("breakStart_" + userId);
 
-      const now = new Date();
+        await updateBoard();
 
-      const total =
-        Date.now() - start;
-
-      const totalMinutes =
-        Math.floor(total / 60000);
-
-      const hours =
-        Math.floor(totalMinutes / 60);
-
-      const minutes =
-        totalMinutes % 60;
-
-      await db.set(
-        `status_${userId}`,
-        "off"
-      );
-
-      await db.delete(
-        `shiftStart_${userId}`
-      );
-
-      const clockInTime =
-        new Date(start)
-          .toLocaleTimeString(
-            "en-US",
-            {
-              hour12: true
-            }
-          );
-
-      const clockOutTime =
-        now.toLocaleTimeString(
-          "en-US",
-          {
-            hour12: true
-          }
-        );
-
-      const embed =
-        new EmbedBuilder()
-
-          .setColor("Red")
-
-          .setTitle(
-            "📤 Clocked Out"
-          )
-
-          .addFields(
-
-            {
-              name: "👤 المستخدم",
-              value: `<@${userId}>`
-            },
-
-            {
-              name: "🟢 Clock In",
-              value: clockInTime
-            },
-
-            {
-              name: "🔴 Clock Out",
-              value: clockOutTime
-            },
-
-            {
-              name: "⏱️ Work Time",
-              value:
-                `${hours}h ${minutes}m`
-            }
-          )
-
-          .setTimestamp();
-
-      client.channels.cache
-        .get(LOG_CHANNEL)
-        ?.send({
-          embeds: [embed]
+        return interaction.editReply({
+          embeds: [
+            responseEmbed(
+              "▶️ انتهت فترة الـ Break",
+              "رجعت للشيفت تاني.",
+              0x2ecc71
+            )
+          ]
         });
-
-      await updateBoard();
-
-      await updateLeaderboard();
-
-      return interaction.followUp({
-        content:
-          `⏱️ ${hours}h ${minutes}m`
-      ,ephemeral: true});
+      }
     }
-  }
-);
+  } catch (error) {
+    console.error("Button interaction error:", error);
 
-// ================= HOURS =================
-
-client.on(
-  "messageCreate",
-  async (message) => {
-
-    if (message.author.bot)
-      return;
-
-    if (
-      !message.content.startsWith(
-        "!hours"
-      )
-    ) return;
-
-    const user =
-      message.mentions.users.first()
-      || message.author;
-
-    const alltime =
-      await db.get(
-        `alltime_${user.id}`
-      ) || 0;
-
-    const weekly =
-      await db.get(
-        `weekly_${getWeekKey()}_${user.id}`
-      ) || 0;
-
-    const monthly =
-      await db.get(
-        `monthly_${getMonthKey()}_${user.id}`
-      ) || 0;
-
-    function format(minutes) {
-
-      const h =
-        Math.floor(minutes / 60);
-
-      const m =
-        minutes % 60;
-
-      return `${h}h ${m}m`;
-    }
-
-    const embed =
-      new EmbedBuilder()
-
-        .setColor("Blue")
-
-        .setTitle("📊 User Hours")
-
-        .addFields(
-
-          {
-            name: "👤 المستخدم",
-            value: `<@${user.id}>`
-          },
-
-          {
-            name: "🏆 All Time",
-            value:
-              format(alltime)
-          },
-
-          {
-            name: "📅 Week",
-            value:
-              format(weekly)
-          },
-
-          {
-            name: "🗓️ Month",
-            value:
-              format(monthly)
-          }
+    return interaction.editReply({
+      embeds: [
+        responseEmbed(
+          "❌ حصل خطأ",
+          "مقدرتش أتأكد من حالة اللايف أو أسجل العملية. حاول تاني بعد شوية.",
+          0xe74c3c
         )
-
-        .setTimestamp();
-
-    message.reply({
-      embeds: [embed]
-    });
+      ]
+    }).catch(() => {});
   }
-);
+});
 
-// ================= ADMIN =================
+// ================= READY =================
 
-client.on(
-  "messageCreate",
-  async (message) => {
+client.once(Events.ClientReady, async readyClient => {
+  console.log("Logged in as " + readyClient.user.tag);
 
-    if (message.author.bot)
-      return;
-
-    if (
-      !message.member.roles.cache
-        .some(role =>
-          ADMIN_ROLES.includes(
-            role.id
-          )
-        )
-    ) return;
-
-    const args =
-      message.content.split(" ");
-      
-// ⛔ FORCE CLOCK OUT
-if (args[0] === "!clockout") {
-
-  const user =
-    message.mentions.users.first() ||
-    await client.users.fetch(args[1]).catch(() => null);
-
-  if (!user) {
-    return message.reply(
-      "❌ الاستخدام الصحيح:\n!clockout @user"
-    );
+  try {
+    await refreshKickStatus();
+  } catch (error) {
+    console.error("Initial Kick status check failed:", error.message);
   }
 
-  const status = await db.get(`status_${user.id}`);
+  await createOrUpdatePanel();
 
-  if (!status || status === "off") {
-    return message.reply("❌ الشخص مش داخل شيفت");
-  }
-
-  const start = await db.get(`shiftStart_${user.id}`);
-
-  const brk = await db.get(`breakStart_${user.id}`);
-
-  const breakTime = brk ? Date.now() - brk : 0;
-
-  const total = Date.now() - start - breakTime;
-
-  const totalMinutes = Math.floor(total / 60000);
-
-  const hours = Math.floor(totalMinutes / 60);
-
-  const minutes = totalMinutes % 60;
-
-  let storedHours = await db.get(`hours_${user.id}`) || 0;
-
-  storedHours += total / 1000 / 60 / 60;
-
-  await db.set(`hours_${user.id}`, storedHours);
-
-  await db.set(`status_${user.id}`, "off");
-
-  await db.delete(`shiftStart_${user.id}`);
-  await db.delete(`breakStart_${user.id}`);
-
-  const clockInTime = new Date(start).toLocaleTimeString("en-US", { hour12: true });
-
-  const clockOutTime = new Date().toLocaleTimeString("en-US", { hour12: true });
-
-  const embed = new EmbedBuilder()
-    .setColor("Red")
-    .setTitle("⛔ Force Clock Out")
-    .addFields(
-      {
-        name: "👤 المستخدم",
-        value: `<@${user.id}>`
-      },
-      {
-        name: "🟢 Clock In",
-        value: clockInTime
-      },
-      {
-        name: "🔴 Clock Out",
-        value: clockOutTime
-      },
-      {
-        name: "⏱️ Work Time",
-        value: `${hours}h ${minutes}m`
-      },
-      {
-        name: "🛡️ بواسطة",
-        value: `<@${message.author.id}>`
-      }
-    )
-    .setTimestamp();
-
-  client.channels.cache.get(LOG_CHANNEL)?.send({
-    embeds: [embed]
-  });
-
-  await updateBoard();
-
-  message.reply({
-    content: `✅ تم عمل Clock Out لـ <@${user.id}>`
-  });
-}
-
-// ✅ FORCE CLOCK IN
-if (args[0] === "!clockin") {
-
-  const user =
-    message.mentions.users.first() ||
-    await client.users.fetch(args[1]).catch(() => null);
-
-  if (!user) {
-    return message.reply(
-      "❌ الاستخدام الصحيح:\n!clockin @user"
-    );
-  }
-
-  const status = await db.get(`status_${user.id}`);
-
-  if (status === "working") {
-    return message.reply("❌ الشخص داخل شيفت بالفعل");
-  }
-
-  const now = new Date();
-
-  await db.set(`status_${user.id}`, "working");
-  await db.set(`shiftStart_${user.id}`, now.getTime());
-
-  const timeString = now.toLocaleTimeString("en-US", { hour12: true });
-
-  const embed = new EmbedBuilder()
-    .setColor("Green")
-    .setTitle("✅ Force Clock In")
-    .addFields(
-      {
-        name: "👤 المستخدم",
-        value: `<@${user.id}>`
-      },
-      {
-        name: "🕒 Clock In",
-        value: timeString
-      },
-      {
-        name: "🛡️ بواسطة",
-        value: `<@${message.author.id}>`
-      }
-    )
-    .setTimestamp();
-
-  client.channels.cache.get(LOG_CHANNEL)?.send({
-    embeds: [embed]
-  });
-
-  await updateBoard();
-
-  message.reply({
-    content: `✅ تم عمل Clock In لـ <@${user.id}>`
-  });
-}
-
-    // ===== ADD HOURS =====
-
-    if (
-      args[0] ===
-      "!addhours"
-    ) {
-
-      const user =
-        message.mentions.users.first()
-        || await client.users
-          .fetch(args[1])
-          .catch(() => null);
-
-      const hoursToAdd =
-        parseFloat(args[2]);
-
-      const type =
-        args[3] || "all";
-
-      if (
-        !user ||
-        isNaN(hoursToAdd)
-      ) {
-
-        return message.reply(
-          "❌ الاستخدام:\n!addhours @user 5 [all/week/month]"
-        );
-      }
-
-      const minutesToAdd =
-        Math.floor(
-          hoursToAdd * 60
-        );
-
-      // ALLTIME
-
-      if (
-        type === "all" ||
-        type === "alltime"
-      ) {
-
-        let current =
-          await db.get(
-            `alltime_${user.id}`
-          ) || 0;
-
-        current +=
-          minutesToAdd;
-
-        await db.set(
-          `alltime_${user.id}`,
-          current
-        );
-      }
-
-      // WEEK
-
-      if (
-        type === "all" ||
-        type === "week"
-      ) {
-
-        let current =
-          await db.get(
-            `weekly_${getWeekKey()}_${user.id}`
-          ) || 0;
-
-        current +=
-          minutesToAdd;
-
-        await db.set(
-          `weekly_${getWeekKey()}_${user.id}`,
-          current
-        );
-      }
-
-      // MONTH
-
-      if (
-        type === "all" ||
-        type === "month"
-      ) {
-
-        let current =
-          await db.get(
-            `monthly_${getMonthKey()}_${user.id}`
-          ) || 0;
-
-        current +=
-          minutesToAdd;
-
-        await db.set(
-          `monthly_${getMonthKey()}_${user.id}`,
-          current
-        );
-      }
-
-      await updateLeaderboard();
-
-      return message.reply(
-        `✅ تمت إضافة ${hoursToAdd} ساعة لـ ${user}`
-      );
+  setInterval(async () => {
+    try {
+      await refreshKickStatus();
+    } catch (error) {
+      console.error("Kick status check failed:", error.message);
     }
+  }, KICK_API_POLL_MS);
 
-    // ===== REMOVE HOURS =====
+  console.log("Attendance system is ready.");
+});
 
-    if (
-      args[0] ===
-      "!removehours"
-    ) {
+// ================= LOGIN =================
 
-      const user =
-        message.mentions.users.first()
-        || await client.users
-          .fetch(args[1])
-          .catch(() => null);
-
-      const hoursToRemove =
-        parseFloat(args[2]);
-
-      const type =
-        args[3] || "all";
-
-      if (
-        !user ||
-        isNaN(hoursToRemove)
-      ) {
-
-        return message.reply(
-          "❌ الاستخدام:\n!removehours @user 5 [all/week/month]"
-        );
-      }
-
-      const minutesToRemove =
-        Math.floor(
-          hoursToRemove * 60
-        );
-
-      // ALLTIME
-
-      if (
-        type === "all" ||
-        type === "alltime"
-      ) {
-
-        let current =
-          await db.get(
-            `alltime_${user.id}`
-          ) || 0;
-
-        current -=
-          minutesToRemove;
-
-        if (current < 0)
-          current = 0;
-
-        await db.set(
-          `alltime_${user.id}`,
-          current
-        );
-      }
-
-      // WEEK
-
-      if (
-        type === "all" ||
-        type === "week"
-      ) {
-
-        let current =
-          await db.get(
-            `weekly_${getWeekKey()}_${user.id}`
-          ) || 0;
-
-        current -=
-          minutesToRemove;
-
-        if (current < 0)
-          current = 0;
-
-        await db.set(
-          `weekly_${getWeekKey()}_${user.id}`,
-          current
-        );
-      }
-
-      // MONTH
-
-      if (
-        type === "all" ||
-        type === "month"
-      ) {
-
-        let current =
-          await db.get(
-            `monthly_${getMonthKey()}_${user.id}`
-          ) || 0;
-
-        current -=
-          minutesToRemove;
-
-        if (current < 0)
-          current = 0;
-
-        await db.set(
-          `monthly_${getMonthKey()}_${user.id}`,
-          current
-        );
-      }
-
-      await updateLeaderboard();
-
-      return message.reply(
-        `✅ تم حذف ${hoursToRemove} ساعة من ${user}`
-      );
-    }
-  }
-);
-
-// ================= AUTO TRACKING =================
-
-setInterval(async () => {
-
-  const all =
-    await db.all();
-
-  for (const data of all) {
-
-    if (
-      !data.id.startsWith(
-        "status_"
-      )
-    ) continue;
-
-    const userId =
-      data.id.replace(
-        "status_",
-        ""
-      );
-
-    if (
-      data.value !==
-      "working"
-    ) continue;
-
-    const weekKey =
-      getWeekKey();
-
-    const monthKey =
-      getMonthKey();
-
-    // ===== ALLTIME =====
-
-    let alltime =
-      await db.get(
-        `alltime_${userId}`
-      ) || 0;
-
-    alltime += 1;
-
-    await db.set(
-      `alltime_${userId}`,
-      alltime
-    );
-
-    // ===== WEEK =====
-
-    let weekly =
-      await db.get(
-        `weekly_${weekKey}_${userId}`
-      ) || 0;
-
-    weekly += 1;
-
-    await db.set(
-      `weekly_${weekKey}_${userId}`,
-      weekly
-    );
-
-    // ===== MONTH =====
-
-    let monthly =
-      await db.get(
-        `monthly_${monthKey}_${userId}`
-      ) || 0;
-
-    monthly += 1;
-
-    await db.set(
-      `monthly_${monthKey}_${userId}`,
-      monthly
-    );
-  }
-
-  await updateBoard();
-
-  await updateLeaderboard();
-
-  console.log(
-    "⏱️ Minute tracking updated"
-  );
-
-}, 60000);
-
-client.login(
-  process.env.TOKEN
-);
+client.login(DISCORD_TOKEN);
