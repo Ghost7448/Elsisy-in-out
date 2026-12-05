@@ -574,6 +574,14 @@ async function removeOldCommandsAndLeaderboard() {
 client.once(Events.ClientReady, async readyClient => {
   console.log("Logged in as " + readyClient.user.tag);
 
+  try {
+    await db.init();
+  } catch (error) {
+    console.error("Supabase database initialization failed:", error);
+    process.exit(1);
+    return;
+  }
+
   await removeOldCommandsAndLeaderboard();
 
   try {
