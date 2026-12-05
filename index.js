@@ -341,12 +341,17 @@ async function refreshKickStatus() {
       const changed=!previousKnown||previousLive!==currentLive;
       if(changed){
         if(wentLive&&statusMessage){
-          await statusMessage.channel.send({
+          const panelChannel=statusMessage.channel;
+          await statusMessage.delete().catch(error=>console.warn("Could not move attendance panel for live announcement:",error.message));
+          statusMessage=null;
+          await panelChannel.send({
             content:"@everyone",
             allowedMentions:{parse:["everyone"]}
           }).catch(error=>console.warn("Could not send live announcement:",error.message));
+          await createOrUpdatePanel();
+        }else{
+          await updateBoard();
         }
-        await updateBoard();
       }
       if(!currentLive){const closed=await clockOutEveryone();if(closed)await updateBoard();}
 
