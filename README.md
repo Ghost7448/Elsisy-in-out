@@ -1,33 +1,41 @@
 # Elsisy Kick Attendance
 
-Discord button-based attendance controlled by a Kick livestream, with PostgreSQL storage.
+Discord button-based attendance controlled by a Kick livestream, using **Supabase PostgreSQL** for persistent storage.
 
-## Railway setup
+## Railway deployment
 
-Create a **PostgreSQL** database service in the same Railway project as the bot.
+The bot is hosted on Railway, but the database remains in **Supabase**. Do not create a Railway PostgreSQL service.
 
-In the bot service → Variables, add/reference:
+In Railway → bot service → Variables, configure:
 
 | Variable | Required | Description |
 | --- | --- | --- |
 | `TOKEN` | Yes | Discord bot token. |
-| `SHIFT_CHANNEL_ID` | Yes | Discord text channel ID where the attendance panel should appear. |
+| `SHIFT_CHANNEL_ID` | Yes | Discord text channel ID for the attendance panel. |
 | `KICK_USERNAME` | Yes | Kick channel username, without the URL. |
 | `KICK_CLIENT_ID` | Yes | Kick application client ID. |
 | `KICK_CLIENT_SECRET` | Yes | Kick application client secret. |
-| `DATABASE_URL` | Yes | Reference the PostgreSQL service variable, e.g. `${{Postgres.DATABASE_URL}}`. Select the actual PostgreSQL service name if it differs. |
-| `KICK_API_POLL_MS` | No | Kick live-status polling interval in milliseconds; defaults to 30000 and is clamped to at least 15000. |
+| `SUPABASE_DB_URL` | Yes | PostgreSQL connection string copied from the Supabase project. |
+| `KICK_API_POLL_MS` | No | Kick live-status polling interval in milliseconds; defaults to 30000. |
+| `SUPABASE_CA_CERT` | No | Supabase database CA certificate in PEM format, only if required by the selected endpoint. |
+| `SUPABASE_CA_CERT_BASE64` | No | Base64 form of the optional CA certificate. Use either CA variable, not both. |
 
-Use Railway's **private** PostgreSQL connection reference. The bot uses the private network and does not need a downloaded CA certificate.
+### Supabase connection
 
-After adding the variables, redeploy the bot service. The app creates its required tables automatically on first successful connection.
+1. Open your Supabase project and go to **Connect**.
+2. Select the **Session pooler** connection method and copy its PostgreSQL URI.
+3. Add that URI to Railway as `SUPABASE_DB_URL`. Make sure the username, password, host, port, and database are copied exactly.
+4. If the direct database connection times out from Railway, use the Session Pooler URI.
+5. Keep TLS certificate verification enabled. Only add the database CA certificate variables if the selected Supabase endpoint requires a CA that Node.js does not already trust.
+
+Do not add `DATABASE_URL` and do not create a Railway PostgreSQL database. The bot creates its required tables in Supabase automatically after a successful connection.
 
 ## Behavior
 
 - The attendance panel contains IN, OUT, and BREAK lists.
 - Clock In, Clock Out, and Break / Resume buttons are enabled only while the configured Kick channel is live.
 - When the Kick stream goes offline, active IN and BREAK sessions are closed.
-- The bot stores panel and attendance state in the PostgreSQL `public.kv` table.
+- The bot stores panel and attendance state in the Supabase `public.kv` table.
 - Old slash commands and the legacy leaderboard are removed during startup.
 - If Discord cannot create or edit the attendance panel temporarily, the bot retries on the next Kick polling cycle.
 
