@@ -519,8 +519,30 @@ client.on(Events.InteractionCreate, async interaction => {
       if(!channel || !channel.messages) throw new Error("Leaderboard channel is unavailable.");
       const freshMessage=await channel.messages.fetch(messageId);
 
+      const updatedEmbed=buildLeaderboardEmbed(entries,page);
+      const oldEmbed=freshMessage.embeds?.[0];
+      const oldDescription=oldEmbed?.description || "";
+      const newDescription=updatedEmbed.data.description || "";
+      const oldFooter=oldEmbed?.footer?.text || "";
+      const newFooter=updatedEmbed.data.footer?.text || "";
+
+      // If Refresh produces exactly the same visible ranking and page,
+      // keep the existing Discord embed untouched and only acknowledge the user.
+      if(action==="leaderboard_refresh" &&
+         oldDescription===newDescription &&
+         oldFooter===newFooter){
+        leaderboardMessages.set(messageId,{message:freshMessage,page});
+        await interaction.followUp({
+          content:"ℹ️ مفيش أي تغييرات جديدة. ساعات الحضور والترتيب زي ما هما، والـ Leaderboard متغيرش.",
+          ephemeral:true
+        }).catch(error=>{
+          console.warn("Could not send no-changes confirmation:",error.message);
+        });
+        return;
+      }
+
       await freshMessage.edit({
-        embeds:[buildLeaderboardEmbed(entries,page)],
+        embeds:[updatedEmbed],
         components:[buildLeaderboardButtons(page,entries.length)]
       });
 
