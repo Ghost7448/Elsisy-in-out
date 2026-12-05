@@ -295,31 +295,29 @@ async function updateBoard(announcement = null) {
 }
 
 async function closeAttendanceSession(userId) {
-  const status=await db.get("status_"+userId), start=Number(await db.get("shiftStart_"+userId))||0;
-  const breakStart=Number(await db.get("breakStart_"+userId))||0, total=Number(await db.get("totalWorkMs_"+userId))||0;
+  const [statusValue,startValue,breakValue,totalValue]=await Promise.all([
+    db.get("status_"+userId),db.get("shiftStart_"+userId),
+    db.get("breakStart_"+userId),db.get("totalWorkMs_"+userId)
+  ]);
+  const start=Number(startValue)||0,breakStart=Number(breakValue)||0,total=Number(totalValue)||0;
   let worked=0;
-  if(status==="working"&&start)worked=Math.max(0,Date.now()-start);
-  else if(status==="break"&&start)worked=Math.max(0,breakStart-start);
-  if(worked>0)await db.set("totalWorkMs_"+userId,total+worked);
-  await db.set("status_"+userId,"off");
-  await db.delete("shiftStart_"+userId);
-  await db.delete("breakStart_"+userId);
+  if(statusValue==="working"&&start)worked=Math.max(0,Date.now()-start);
+  else if(statusValue==="break"&&start)worked=Math.max(0,breakStart-start);
+  const writes=[db.set("status_"+userId,"off"),db.delete("shiftStart_"+userId),db.delete("breakStart_"+userId)];
+  if(worked>0)writes.push(db.set("totalWorkMs_"+userId,total+worked));
+  await Promise.all(writes);
 }
 
 async function clockOutEveryone() {
   const all = await db.all();
   let changed = false;
 
-  for (const item of all) {
-    if (!item.id.startsWith("status_")) continue;
-
-    if (item.value !== "working" && item.value !== "break") {
-      continue;
-    }
-
-    const userId = item.id.slice("status_".length);
-    await closeAttendanceSession(userId);
-    changed = true;
+  const activeUsers=all
+    .filter(item=>item.id.startsWith("status_")&&(item.value==="working"||item.value==="break"))
+    .map(item=>item.id.slice("status_".length));
+  if(activeUsers.length){
+    await Promise.all(activeUsers.map(userId=>closeAttendanceSession(userId)));
+    changed=true;
   }
 
   return changed;
@@ -341,7 +339,15 @@ async function refreshKickStatus() {
 
       const wentLive=currentLive&&previousKnown&&!previousLive;
       const changed=!previousKnown||previousLive!==currentLive;
-      if(changed)await updateBoard(wentLive?"@everyone":null);
+      if(changed){
+        if(wentLive&&statusMessage){
+          await statusMessage.channel.send({
+            content:"@everyone",
+            allowedMentions:{parse:["everyone"]}
+          }).catch(error=>console.warn("Could not send live announcement:",error.message));
+        }
+        await updateBoard();
+      }
       if(!currentLive){const closed=await clockOutEveryone();if(closed)await updateBoard();}
 
       return currentLive;
