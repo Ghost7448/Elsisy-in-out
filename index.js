@@ -470,26 +470,43 @@ client.on(Events.InteractionCreate, async interaction => {
     const currentPage=Number(pageText)||0;
     const messageId=interaction.message.id;
 
+    // Acknowledge every leaderboard button before doing any work.
+    // Discord component interactions must be acknowledged quickly.
+    try {
+      await interaction.deferUpdate();
+    } catch (ackError) {
+      console.error("Could not acknowledge leaderboard button interaction:", {
+        message: ackError.message,
+        code: ackError.code,
+        status: ackError.status
+      });
+      return;
+    }
+
     if(leaderboardRefreshLocks.has(messageId)){
-      await interaction.reply({content:"⏳ التحديث شغال بالفعل، استنى لحظة.",ephemeral:true}).catch(()=>{});
+      await interaction.followUp({content:"⏳ التحديث شغال بالفعل، استنى لحظة.",ephemeral:true}).catch(()=>{});
       return;
     }
 
     leaderboardRefreshLocks.add(messageId);
     try{
-      // Acknowledge the component immediately so Discord does not expire the interaction.
-      await interaction.deferUpdate();
-
       // Do not touch the Discord message unless the database read succeeds.
       const entries=await getLeaderboardEntries();
 
-      // A zero-row result must not erase a leaderboard that already has content.
+      // An empty database result must NEVER replace an existing leaderboard message.
+      // This also protects against temporary/incomplete reads from Supabase.
       if(entries.length===0){
-        const existingDescription=interaction.message.embeds?.[0]?.description || "";
-        const isAlreadyEmpty=existingDescription==="لسه مفيش ساعات حضور مسجلة.";
-        if(!isAlreadyEmpty){
-          throw new Error("Refresh returned zero leaderboard entries; existing leaderboard was preserved.");
+        console.warn("Leaderboard button action skipped: database returned zero entries; existing message was preserved.", {
+          messageId,
+          action
+        });
+        if(action==="leaderboard_refresh"){
+          await interaction.followUp({
+            content:"⚠️ قاعدة البيانات رجّعت بيانات فاضية؛ سيبت الـ Leaderboard القديم زي ما هو وممسحتوش.",
+            ephemeral:true
+          }).catch(()=>{});
         }
+        return;
       }
 
       const pages=Math.max(1,Math.ceil(entries.length/10));
