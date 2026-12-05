@@ -22,7 +22,7 @@ const KICK_USERNAME = (
   process.env.KICK_USERNAME ||
   process.env.KICK_CHANNEL ||
   ""
-).trim().replace(/^@/, "").replace(/^https?:\/\/(www\.)?kick\.com\//i, "").replace(/\/$/, "").toLowerCase();
+).trim().replace(/^@/, "").replace(/^https?:\/\/(www\.)?kick\.com\//i, "").replace(/\/$/, "");
 
 const KICK_CLIENT_ID = process.env.KICK_CLIENT_ID;
 const KICK_CLIENT_SECRET = process.env.KICK_CLIENT_SECRET;
