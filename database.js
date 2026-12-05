@@ -8,17 +8,48 @@ if (!connectionString) {
   );
 }
 
+// Supply the Supabase project CA certificate through Railway Variables.
+// Raw PEM is supported; the BASE64 variant is useful when multiline values
+// are inconvenient in the hosting dashboard.
+const caCertificate = (
+  process.env.SUPABASE_CA_CERT ||
+  (process.env.SUPABASE_CA_CERT_BASE64
+    ? Buffer.from(process.env.SUPABASE_CA_CERT_BASE64, "base64").toString("utf8")
+    : "")
+).replace(/\\n/g, "\n").trim();
+
+function getConnectionStringWithoutSslOverrides(value) {
+  let parsed;
+
+  try {
+    parsed = new URL(value);
+  } catch {
+    throw new Error("SUPABASE_DB_URL is not a valid PostgreSQL connection URL.");
+  }
+
+  // node-postgres lets SSL query parameters in the URL override the explicit
+  // ssl object. We configure TLS below so the supplied CA is always used.
+  for (const parameter of ["sslmode", "sslrootcert", "sslcert", "sslkey"]) {
+    parsed.searchParams.delete(parameter);
+  }
+
+  return parsed.toString();
+}
+
 const pool = new Pool({
-  connectionString,
-  // Supabase connections must use TLS. Keep certificate verification enabled.
-  ssl: { rejectUnauthorized: true },
+  connectionString: getConnectionStringWithoutSslOverrides(connectionString),
+  ssl: {
+    ca: caCertificate || undefined,
+    rejectUnauthorized: true
+  },
   max: 5,
   idleTimeoutMillis: 30000,
-  connectionTimeoutMillis: 15000
+  connectionTimeoutMillis: 20000,
+  keepAlive: true
 });
 
 pool.on("error", error => {
-  console.error("Unexpected Supabase PostgreSQL pool error:", error);
+  console.error("Unexpected Supabase PostgreSQL pool error:", error.message);
 });
 
 let initializationPromise = null;
@@ -27,8 +58,22 @@ async function init() {
   if (initializationPromise) return initializationPromise;
 
   initializationPromise = (async () => {
+    if (!caCertificate) {
+      throw new Error(
+        "Missing SUPABASE_CA_CERT. Download the database CA certificate from Supabase Dashboard > Database > Settings > SSL Configuration, then add its full PEM contents as the Railway variable SUPABASE_CA_CERT. Keep certificate verification enabled."
+      );
+    }
+
+    if (
+      !caCertificate.includes("-----BEGIN CERTIFICATE-----") ||
+      !caCertificate.includes("-----END CERTIFICATE-----")
+    ) {
+      throw new Error(
+        "SUPABASE_CA_CERT is not a valid PEM certificate. Paste the complete certificate, including BEGIN/END CERTIFICATE lines."
+      );
+    }
+
     // The bot creates and updates its own schema on first startup.
-    // All values used by the attendance system are stored in kv as JSONB.
     await pool.query(`
       CREATE TABLE IF NOT EXISTS public.kv (
         id TEXT PRIMARY KEY,
@@ -37,8 +82,7 @@ async function init() {
       )
     `);
 
-    // Keep the legacy tables available as well, so existing deployments
-    // have the same basic schema even though the current buttons flow uses kv.
+    // Keep the legacy tables available for deployments that still use them.
     await pool.query(`
       CREATE TABLE IF NOT EXISTS public.users (
         user_id TEXT PRIMARY KEY,
