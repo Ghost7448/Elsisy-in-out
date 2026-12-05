@@ -1,0 +1,18 @@
+{
+  "name": "elsisy-kick-attendance",
+  "version": "2.1.0",
+  "private": true,
+  "description": "Discord attendance buttons controlled by Kick livestream status, with Supabase PostgreSQL storage",
+  "main": "index.js",
+  "scripts": {
+    "start": "node index.js"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "discord.js": "^14.19.3",
+    "dotenv": "^16.6.1",
+    "pg": "^8.16.3"
+  }
+}
