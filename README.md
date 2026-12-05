@@ -16,7 +16,7 @@ In Railway → bot service → Variables, configure:
 | `KICK_CLIENT_ID` | Yes | Kick application client ID. |
 | `KICK_CLIENT_SECRET` | Yes | Kick application client secret. |
 | `SUPABASE_DB_URL` | Yes | PostgreSQL connection string copied from the Supabase project. |
-| `KICK_API_POLL_MS` | No | Kick live-status polling interval in milliseconds; defaults to 30000. |
+| `KICK_API_POLL_MS` | No | Kick live-status polling interval in milliseconds; defaults to 5000 (5 seconds). |
 | `SUPABASE_CA_CERT` | No | Supabase database CA certificate in PEM format, only if required by the selected endpoint. |
 | `SUPABASE_CA_CERT_BASE64` | No | Base64 form of the optional CA certificate. Use either CA variable, not both. |
 
@@ -34,7 +34,10 @@ Do not add `DATABASE_URL` and do not create a Railway PostgreSQL database. The b
 
 - The attendance panel contains IN, OUT, and BREAK lists.
 - Clock In, Clock Out, and Break / Resume buttons are enabled only while the configured Kick channel is live.
-- When the Kick stream goes offline, active IN and BREAK sessions are closed.
+- When the Kick stream goes offline, the panel switches to OFFLINE immediately and active IN and BREAK sessions are closed.
+- When the Kick stream starts, the bot posts an `@everyone` announcement above a refreshed attendance panel. The bot needs the Discord **Mention @everyone, @here, and All Roles** permission in that channel.
+- `/leaderboard` shows cumulative staff work time, rankings, and page buttons. It refreshes every minute.
+- Break time is excluded from work totals. Pressing Clock In while on Break resumes the current shift.
 - The bot stores panel and attendance state in the Supabase `public.kv` table.
 - Old slash commands and the legacy leaderboard are removed during startup.
 - If Discord cannot create or edit the attendance panel temporarily, the bot retries on the next Kick polling cycle.
