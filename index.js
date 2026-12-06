@@ -1518,31 +1518,58 @@ client.on(Events.InteractionCreate, async interaction => {
 
     leaderboardRefreshLocks.add(messageId);
     try {
+      // Acknowledge the component immediately. Slow Supabase reads must not let
+      // Discord expire the interaction before the page edit is attempted.
+      await interaction.deferUpdate();
+
       const entries = await getLeaderboardEntries();
       if (!entries.length) {
-        await interaction.reply({ content: "⚠️ مفيش بيانات حضور كافية لتغيير الصفحة. الـ Leaderboard محفوظ زي ما هو.", ephemeral: true }).catch(() => {});
+        await interaction.followUp({
+          content: "⚠️ مفيش بيانات حضور كافية لتغيير الصفحة. الـ Leaderboard محفوظ زي ما هو.",
+          ephemeral: true
+        }).catch(() => {});
         return;
       }
+
       const pages = Math.max(1, Math.ceil(entries.length / 10));
       const page = Math.min(Math.max(0, currentPage + (action === "leaderboard_next" ? 1 : -1)), pages - 1);
       const embed = await buildLeaderboardEmbed(entries, page);
       const components = [buildLeaderboardButtons(page, entries.length)];
 
-      // Component update edits the exact message Discord delivered with the interaction.
-      // No channel fetch, message fetch, interaction webhook edit, or replacement send.
-      await interaction.update({
+      // Edit the exact message attached to this button interaction. Never send
+      // a replacement message from pagination.
+      const updatedMessage = await interaction.message.edit({
         embeds: [embed],
         components,
         allowedMentions: { parse: [] }
       });
-      await saveLeaderboardTracking(interaction.message, page);
+      await saveLeaderboardTracking(updatedMessage, page);
       console.log("Leaderboard page updated in-place:", { messageId, page, pages });
     } catch (error) {
       console.error("Leaderboard page action failed:", {
-        messageId, message: error.message, code: error.code, status: error.status, stack: error.stack
+        messageId,
+        channelId: interaction.channelId,
+        message: error.message,
+        code: error.code,
+        status: error.status,
+        stack: error.stack
       });
-      if (!interaction.replied && !interaction.deferred) {
-        await interaction.reply({ content: "❌ مقدرتش أغيّر صفحة الـ Leaderboard. راجع Deploy Logs.", ephemeral: true }).catch(() => {});
+
+      if (Number(error.code) === 10008) {
+        await interaction.followUp({
+          content: "⚠️ رسالة الـ Leaderboard نفسها مش موجودة على Discord، مقدرتش أعدّلها ومبعتش رسالة بديلة.",
+          ephemeral: true
+        }).catch(() => {});
+      } else if (interaction.deferred || interaction.replied) {
+        await interaction.followUp({
+          content: "❌ مقدرتش أغيّر صفحة الـ Leaderboard. راجع Deploy Logs.",
+          ephemeral: true
+        }).catch(() => {});
+      } else {
+        await interaction.reply({
+          content: "❌ مقدرتش أغيّر صفحة الـ Leaderboard. راجع Deploy Logs.",
+          ephemeral: true
+        }).catch(() => {});
       }
     } finally {
       leaderboardRefreshLocks.delete(messageId);
@@ -1740,13 +1767,15 @@ client.once(Events.ClientReady, async readyClient => {
 
   startKickWebhookServer();
 
-  await registerLeaderboardCommand();
-
+  // Restore the canonical leaderboard before registering commands or starting
+  // timers, so an early /leaderboard invocation cannot publish a duplicate.
   try {
     await restoreLeaderboardMessages();
   } catch (error) {
     console.error("Could not restore saved leaderboard messages:", error);
   }
+
+  await registerLeaderboardCommand();
 
   try {
     await refreshKickStatus();
