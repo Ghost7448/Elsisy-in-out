@@ -174,7 +174,7 @@ const MODERATION_BAD_WORDS = [...new Set([
 ].map(word => word.trim()).filter(Boolean))];
 
 function escapeRegExp(value) {
-  return value.replace(/[.*+?^$()|[\]\\]/g, "\\let kickEventsSubscribed = false;");
+  return value.replace(/[.*+?^$()|[\]\\]/g, match => "\\" + match);
 }
 
 function formatMemberMessage(value) {
