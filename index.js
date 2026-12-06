@@ -9,7 +9,10 @@ const {
   ButtonStyle,
   EmbedBuilder,
   SlashCommandBuilder,
-  PermissionFlagsBits
+  PermissionFlagsBits,
+  ModalBuilder,
+  TextInputBuilder,
+  TextInputStyle
 } = require("discord.js");
 
 const db = require("./database");
@@ -32,6 +35,7 @@ const KICK_USERNAME = (
 
 const KICK_CLIENT_ID = process.env.KICK_CLIENT_ID;
 const KICK_CLIENT_SECRET = process.env.KICK_CLIENT_SECRET;
+const KICK_MODERATOR_USERNAMES = [...new Set((process.env.KICK_MODERATOR_USERNAMES || "").split(",").map(name => name.trim().replace(/^@/, "").toLowerCase()).filter(Boolean))];
 const MODERATION_LOG_CHANNEL_ID = process.env.MODERATION_LOG_CHANNEL_ID || "";
 const KICK_WEBHOOK_PATH = process.env.KICK_WEBHOOK_PATH || "/kick/webhook";
 // Check Kick live status every 5 seconds by default.
@@ -279,6 +283,14 @@ async function sendModerationActionLog(payload, eventMessageId) {
     const stats = await db.get(key).catch(() => null) || { ban: 0, timeout: 0, kick: 0 };
     stats[type] = (Number(stats[type]) || 0) + 1;
     stats.lastAction = { type, target: target.username || "Unknown", at: createdAt, reason: metadata.reason || "" };
+    stats.moderatorUsername = String(moderator.username || "").replace(/^@/, "");
+    const linkedDiscordId = stats.moderatorUsername
+      ? await db.get("kickModeratorByUsername_" + stats.moderatorUsername.toLowerCase()).catch(() => null)
+      : null;
+    if (linkedDiscordId) {
+      stats.discordUserId = String(linkedDiscordId);
+      await db.set("kickModeratorDiscord_" + String(linkedDiscordId), String(moderatorId));
+    }
     await db.set(key, stats);
     if (countEventKey) await db.set(countEventKey, true);
   }
@@ -750,7 +762,10 @@ async function handleStaffCommand(interaction) {
   const userId = member.id;
   if (name === "modstats") {
     await interaction.deferReply({ ephemeral: true });
-    const stats = await db.get("moderationStats_" + userId) || { ban: 0, timeout: 0, kick: 0 };
+    const kickModeratorId = await db.get("kickModeratorDiscord_" + userId);
+    const stats = kickModeratorId
+      ? await db.get("moderationStats_" + String(kickModeratorId)) || { ban: 0, timeout: 0, kick: 0 }
+      : await db.get("moderationStats_" + userId) || { ban: 0, timeout: 0, kick: 0 };
     const embed = new EmbedBuilder().setColor(0x8b0000).setTitle("📊 Moderation Stats • " + member.username)
       .addFields(
         { name: "Bans", value: String(Number(stats.ban) || 0), inline: true },
@@ -765,7 +780,7 @@ async function handleStaffCommand(interaction) {
     await interaction.deferReply({ ephemeral: true });
     const ms = await getMemberWorkMs(userId);
     const embed = new EmbedBuilder().setColor(0x8b0000).setTitle("⏱️ Staff Work Time")
-      .setDescription("**العضو:** " + member + "\n**إجمالي الوقت:** " + formatWorkDuration(ms));
+      .setDescription("**العضو:** <@" + userId + ">\n**إجمالي الوقت:** " + formatWorkDuration(ms));
     await interaction.editReply({ embeds: [embed] });
     return true;
   }
@@ -795,10 +810,121 @@ async function handleStaffCommand(interaction) {
   }
   await updateBoard().catch(error => console.error("Attendance board update after manual time adjustment failed:", error));
   await interaction.reply({
-    content: (name === "addtime" ? "✅ تمت إضافة " : "✅ تم خصم ") + formatWorkDuration(amount) + " " + (name === "addtime" ? "للعضو " : "من العضو ") + member + ".\n**الإجمالي الجديد:** " + formatWorkDuration(await getMemberWorkMs(userId)),
+    content: (name === "addtime" ? "✅ تمت إضافة " : "✅ تم خصم ") + formatWorkDuration(amount) + " " + (name === "addtime" ? "للعضو " : "من العضو ") + "<@" + userId + ">." + "\n**الإجمالي الجديد:** " + formatWorkDuration(await getMemberWorkMs(userId)),
     ephemeral: true
   });
   return true;
+}
+
+
+function normalizeKickUsername(value) {
+  return String(value || "").trim().replace(/^@/, "").replace(/^https?:\\/\\/(www\\.)?kick\\.com\\//i, "").replace(/\\/$/, "").toLowerCase();
+}
+
+async function buildTotalActionEmbed() {
+  const all = await db.all();
+  const moderators = all
+    .filter(item => item.id.startsWith("moderationStats_"))
+    .map(item => ({ kickId: item.id.slice("moderationStats_".length), stats: item.value || {} }))
+    .sort((a, b) => (Number(b.stats.ban) + Number(b.stats.timeout)) - (Number(a.stats.ban) + Number(a.stats.timeout)));
+
+  const totalBans = moderators.reduce((sum, item) => sum + (Number(item.stats.ban) || 0), 0);
+  const totalTimeouts = moderators.reduce((sum, item) => sum + (Number(item.stats.timeout) || 0), 0);
+  const rows = moderators.map((item, index) => {
+    const label = item.stats.discordUserId
+      ? "<@" + item.stats.discordUserId + ">"
+      : safeLogText(item.stats.moderatorUsername || ("Kick ID " + item.kickId), 80);
+    return (index + 1) + ". " + label + " — 🔨 **" + (Number(item.stats.ban) || 0) + "** Bans | ⏱️ **" + (Number(item.stats.timeout) || 0) + "** Timeouts";
+  });
+  const description = rows.length ? rows.slice(0, 35).join("\\n") : "لسه مفيش عقوبات مسجلة.";
+  return new EmbedBuilder()
+    .setColor(0x8b0000)
+    .setTitle("📊 Total Moderation Actions")
+    .addFields(
+      { name: "إجمالي الـ Bans", value: String(totalBans), inline: true },
+      { name: "إجمالي الـ Timeouts", value: String(totalTimeouts), inline: true },
+      { name: "إجمالي العقوبات", value: String(totalBans + totalTimeouts), inline: true },
+      { name: "إحصائيات المودز", value: description.slice(0, 4000), inline: false }
+    )
+    .setFooter({ text: "Auto update every 60 seconds" })
+    .setTimestamp();
+}
+
+async function refreshTotalActionMessages() {
+  const records = (await db.all()).filter(item => item.id.startsWith("totalActionMessage_"));
+  if (!records.length) return;
+  const embed = await buildTotalActionEmbed();
+  for (const record of records) {
+    const messageId = record.id.slice("totalActionMessage_".length);
+    try {
+      const channel = await client.channels.fetch(record.value?.channelId);
+      if (!channel?.messages) throw new Error("Total Action channel is unavailable.");
+      const message = await channel.messages.fetch(messageId);
+      await message.edit({ embeds: [embed], allowedMentions: { parse: [] } });
+    } catch (error) {
+      if ([10003, 10008].includes(Number(error.code))) {
+        await db.delete(record.id).catch(() => {});
+      } else {
+        console.error("Total Action refresh failed:", messageId, error.message);
+      }
+    }
+  }
+}
+
+async function createRegistrationPanel(interaction) {
+  const embed = new EmbedBuilder()
+    .setColor(0x8b0000)
+    .setTitle("📝 تسجيل مود Kick")
+    .setDescription("اضغط على الزر بالأسفل وسجّل اسم المستخدم الخاص بك على Kick.\nهيتم التأكد إن اليوزر موجود ضمن قائمة مودات القناة، وبعدها ربط حساب Kick بحساب Discord بتاعك.")
+    .setFooter({ text: "Kick Moderator Registration" });
+  const row = new ActionRowBuilder().addComponents(
+    new ButtonBuilder().setCustomId("kick_register_open").setLabel("تسجيل كيك").setEmoji("🎮").setStyle(ButtonStyle.Primary)
+  );
+  await interaction.reply({ embeds: [embed], components: [row] });
+}
+
+async function submitKickModeratorRegistration(interaction) {
+  const usernameRaw = interaction.fields.getTextInputValue("kick_username");
+  const username = normalizeKickUsername(usernameRaw);
+  if (!/^[a-zA-Z0-9_]{1,25}$/.test(username)) {
+    await interaction.reply({ content: "❌ اكتب يوزر Kick صحيح من غير رابط أو مسافات.", ephemeral: true });
+    return;
+  }
+  if (!KICK_MODERATOR_USERNAMES.length) {
+    await interaction.reply({ content: "⚠️ قائمة مودات Kick مش متضبطة. خلي الإدارة تضيف KICK_MODERATOR_USERNAMES في Railway Variables.", ephemeral: true });
+    return;
+  }
+  if (!KICK_MODERATOR_USERNAMES.includes(username)) {
+    await interaction.reply({ content: "❌ اليوزر **" + safeLogText(username, 40) + "** مش موجود في قائمة مودات Kick.", ephemeral: true });
+    return;
+  }
+  const discordId = interaction.user.id;
+  const existingOwner = await db.get("kickModeratorByUsername_" + username);
+  if (existingOwner && String(existingOwner) !== discordId) {
+    await interaction.reply({ content: "❌ يوزر Kick ده مربوط بالفعل بحساب Discord تاني. كلم الإدارة.", ephemeral: true });
+    return;
+  }
+  const existingKick = await db.get("kickModeratorUsernameByDiscord_" + discordId);
+  if (existingKick && existingKick !== username) {
+    await interaction.reply({ content: "❌ حساب Discord بتاعك مربوط بيوزر Kick تاني بالفعل. كلم الإدارة لتعديل الربط.", ephemeral: true });
+    return;
+  }
+  await db.set("kickModeratorByUsername_" + username, discordId);
+  await db.set("kickModeratorUsernameByDiscord_" + discordId, username);
+  const kickId = await db.get("kickModeratorDiscord_" + discordId);
+  if (kickId) {
+    const stats = await db.get("moderationStats_" + String(kickId));
+    if (stats) {
+      stats.discordUserId = discordId;
+      stats.moderatorUsername = username;
+      await db.set("moderationStats_" + String(kickId), stats);
+    }
+  }
+  await interaction.reply({
+    content: "✅ تم تسجيل Kick بنجاح وربط **" + safeLogText(username, 40) + "** بحسابك في Discord: <@" + discordId + ">.",
+    ephemeral: true,
+    allowedMentions: { users: [discordId] }
+  });
 }
 
 // ================= BUTTON INTERACTIONS =================
@@ -812,6 +938,37 @@ function responseEmbed(title, description, color) {
 }
 
 client.on(Events.InteractionCreate, async interaction => {
+  if (interaction.isChatInputCommand() && interaction.commandName === "register") {
+    try { await createRegistrationPanel(interaction); }
+    catch (error) { console.error("Registration panel failed:", error); await interaction.reply({ content: "❌ مقدرتش أنشئ رسالة التسجيل.", ephemeral: true }).catch(() => {}); }
+    return;
+  }
+  if (interaction.isChatInputCommand() && interaction.commandName === "totalaction") {
+    try {
+      await interaction.deferReply();
+      const embed = await buildTotalActionEmbed();
+      const message = await interaction.editReply({ embeds: [embed], allowedMentions: { parse: [] } });
+      await db.set("totalActionMessage_" + message.id, { channelId: message.channelId });
+    } catch (error) {
+      console.error("Total Action command failed:", error);
+      const reply = { content: "❌ مقدرتش أجهز Total Action.", ephemeral: true };
+      if (interaction.deferred || interaction.replied) await interaction.followUp(reply).catch(() => {});
+      else await interaction.reply(reply).catch(() => {});
+    }
+    return;
+  }
+  if (interaction.isModalSubmit() && interaction.customId === "kick_register_modal") {
+    try { await submitKickModeratorRegistration(interaction); }
+    catch (error) { console.error("Kick registration failed:", error); await interaction.reply({ content: "❌ حصل خطأ أثناء تسجيل حساب Kick.", ephemeral: true }).catch(() => {}); }
+    return;
+  }
+  if (interaction.isButton() && interaction.customId === "kick_register_open") {
+    const modal = new ModalBuilder().setCustomId("kick_register_modal").setTitle("تسجيل حساب Kick");
+    const input = new TextInputBuilder().setCustomId("kick_username").setLabel("Kick Username").setPlaceholder("اكتب اليوزر بدون @").setStyle(TextInputStyle.Short).setRequired(true).setMaxLength(40);
+    modal.addComponents(new ActionRowBuilder().addComponents(input));
+    await interaction.showModal(modal);
+    return;
+  }
   if (interaction.isChatInputCommand() && ["modstats", "time", "addtime", "removetime"].includes(interaction.commandName)) {
     try { await handleStaffCommand(interaction); }
     catch (error) {
@@ -1069,6 +1226,8 @@ client.on(Events.InteractionCreate, async interaction => {
 async function registerLeaderboardCommand(){
   const commands = [
     new SlashCommandBuilder().setName("leaderboard").setDescription("View staff attendance hours and rankings"),
+    new SlashCommandBuilder().setName("totalaction").setDescription("Show total bans and timeouts for all Kick moderators"),
+    new SlashCommandBuilder().setName("register").setDescription("Post the Kick moderator registration panel"),
     new SlashCommandBuilder().setName("modstats").setDescription("View a member's moderation statistics").addUserOption(o => o.setName("member").setDescription("Member to inspect").setRequired(true)),
     new SlashCommandBuilder().setName("time").setDescription("View a member's total work time").addUserOption(o => o.setName("member").setDescription("Member to inspect").setRequired(true)),
     new SlashCommandBuilder().setName("addtime").setDescription("Add work time to a member (Manage Server)").addUserOption(o => o.setName("member").setDescription("Member").setRequired(true)).addStringOption(o => o.setName("duration").setDescription("Examples: 30m, 2h, 1d12h").setRequired(true)),
@@ -1138,7 +1297,13 @@ client.once(Events.ClientReady, async readyClient => {
     }
   },10000);
 
+  setInterval(async () => {
+    try { await refreshTotalActionMessages(); }
+    catch (error) { console.error("Total Action auto-refresh cycle failed:", error); }
+  }, 60000);
+
   console.log("Leaderboard LIVE auto-refresh enabled: every 10 seconds.");
+  console.log("Total Action auto-refresh enabled: every 60 seconds.");
   console.log("Attendance system startup completed.");
 });
 
