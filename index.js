@@ -406,7 +406,8 @@ async function ensureKickEventSubscriptions() {
 async function ensureStreamSession(stream) {
   if (!stream) return null;
   const startedAt = stream.started_at || new Date().toISOString();
-  const streamId = String(stream.id || startedAt);
+  const streamId = String(startedAt || stream.id || new Date().toISOString());
+  if (await db.get("reportedStream_" + streamId).catch(() => false)) return null;
   const existing = await db.get("activeStreamSession").catch(() => null);
   if (existing && String(existing.streamId) === streamId) {
     await updateStreamViewerSnapshot(stream);
@@ -458,7 +459,7 @@ function buildStreamReportEmbed(session, results, endedAt) {
     if (!items.length) return "لا يوجد";
     return items.slice(0, 18).map(item => {
       if (absentList) return "<@" + item.discordId + "> — غياب رقم **" + item.absenceCount + "** (إجمالي الغياب: " + item.absenceCount + ")";
-      return "<@" + item.discordId + "> — **" + formatWorkDuration(item.workedMs) + "**";
+      return "<@" + item.discordId + "> — **" + formatWorkDuration(item.workedMs) + "** (حضر " + item.attendanceCount + " ستريم)";
     }).join("\n") + (items.length > 18 ? "\n... و " + (items.length - 18) + " آخرين" : "");
   };
   const duration = Math.max(0, new Date(endedAt).getTime() - new Date(session.startedAt).getTime());
