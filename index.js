@@ -1164,7 +1164,7 @@ function buildRegisteredUsersEmbeds(users) {
   }
   if (current.length) chunks.push(current);
 
-  return chunks.slice(0, 10).map((chunk, index) => {
+  return chunks.map((chunk, index) => {
     const embed = new EmbedBuilder()
       .setColor(0x2ecc71)
       .setTitle(index === 0 ? "👥 Registered Kick Users" : "👥 Registered Kick Users (continued)")
@@ -1351,11 +1351,21 @@ client.on(Events.InteractionCreate, async interaction => {
       await interaction.deferReply({ ephemeral: true });
       const users = await getRegisteredKickUsers();
       const embeds = buildRegisteredUsersEmbeds(users);
+      // Discord accepts at most 10 embeds per message. Send additional
+      // embed batches as follow-ups, always without any buttons.
       await interaction.editReply({
-        embeds,
+        embeds: embeds.slice(0, 10),
         components: [],
         allowedMentions: { parse: [] }
       });
+      for (let offset = 10; offset < embeds.length; offset += 10) {
+        await interaction.followUp({
+          embeds: embeds.slice(offset, offset + 10),
+          components: [],
+          ephemeral: true,
+          allowedMentions: { parse: [] }
+        });
+      }
       console.log("Users command sent full list without pagination buttons:", {
         count: users.length,
         embeds: embeds.length,
