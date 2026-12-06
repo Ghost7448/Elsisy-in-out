@@ -625,16 +625,22 @@ async function getLeaderboardEntries() {
   }
   return entries.sort((a,b)=>b.milliseconds-a.milliseconds);
 }
-async function buildLeaderboardEmbed(entries,page){
-  const size=10,pages=Math.max(1,Math.ceil(entries.length/size)),p=Math.min(Math.max(0,page),pages-1),slice=entries.slice(p*size,(p+1)*size);
-  const rows = await Promise.all(slice.map(async (e,i)=>{
-    const rank=p*size+i+1,medal=rank===1?"🥇":rank===2?"🥈":rank===3?"🥉":"**"+rank+".**";
-    const memberLabel = await formatDiscordMemberLabel(e.userId);
-    return medal+" "+memberLabel+"\n　└ ⏱️ **"+formatDuration(e.milliseconds)+"**";
+async function buildLeaderboardEmbed(entries){
+  const rows=await Promise.all(entries.map(async(e,i)=>{
+    const rank=i+1,medal=rank===1?"🥇":rank===2?"🥈":rank===3?"🥉":"**"+rank+".**";
+    const memberLabel=await formatDiscordMemberLabel(e.userId);
+    return medal+" "+memberLabel+" — **"+formatDuration(e.milliseconds)+"**";
   }));
-  // Separate each leaderboard entry with a blank line for clear visual spacing.
-  const desc=rows.length?rows.join("\n\n"):"لسه مفيش ساعات حضور مسجلة.";
-  return new EmbedBuilder().setColor(0x8b0000).setTitle("🏆 Staff Attendance Leaderboard").setDescription(desc).setFooter({text:"Page "+(p+1)+" / "+pages+" • LIVE • Updates every 10 seconds"}).setTimestamp();
+  const embed=new EmbedBuilder().setColor(0x8b0000).setTitle("🏆 Staff Attendance Leaderboard");
+  const descriptionRows=[];const extraRows=[];let used=0;
+  for(const row of rows){const addition=(descriptionRows.length?"\n":"")+row;if(used+addition.length<=3900){descriptionRows.push(row);used+=addition.length;}else extraRows.push(row);}
+  embed.setDescription(descriptionRows.length?descriptionRows.join("\n"):"لسه مفيش ساعات حضور مسجلة.");
+  let remaining=5600-used-embed.data.title.length;let chunk=[];let chunkLength=0;let fieldIndex=descriptionRows.length+1;
+  for(const row of extraRows){const addition=(chunk.length?"\n":"")+row;if(chunkLength+addition.length>950||remaining<addition.length+30){if(chunk.length&&remaining>30){const value=chunk.join("\n");embed.addFields({name:"باقي الترتيب "+fieldIndex,value});remaining-=value.length+30;fieldIndex+=chunk.length;chunk=[];chunkLength=0;}else break;}if(remaining<=addition.length+30)break;chunk.push(row);chunkLength+=addition.length;}
+  if(chunk.length&&remaining>30)embed.addFields({name:"باقي الترتيب "+fieldIndex,value:chunk.join("\n")});
+  const shown=descriptionRows.length+extraRows.length;
+  embed.setFooter({text:entries.length>shown?"تم عرض "+shown+" من "+entries.length+" عضو • حدود Discord للـ Embed":"إجمالي الأعضاء: "+entries.length+" • LIVE"});
+  return embed.setTimestamp();
 }
 function buildLeaderboardButtons(page,count){const pages=Math.max(1,Math.ceil(count/10));return new ActionRowBuilder().addComponents(
   new ButtonBuilder().setCustomId("leaderboard_prev:"+page).setLabel("Previous").setEmoji("◀️").setStyle(ButtonStyle.Secondary).setDisabled(page<=0),
@@ -695,7 +701,6 @@ async function refreshLeaderboardMessages() {
       if (!isLeaderboardContentUnchanged(message.embeds?.[0], embed)) {
         await message.edit({
           embeds: [embed],
-          components: [buildLeaderboardButtons(page, entries.length)],
           allowedMentions: { parse: [] }
         });
       }
@@ -734,95 +739,30 @@ async function findRecentLeaderboardMessage(channel, limit = 100) {
 }
 
 async function restoreLeaderboardMessages() {
-  const all = await db.all();
-  const legacy = all
-    .filter(item => item.id.startsWith("leaderboardMessage_"))
-    .map(item => ({
-      messageId: item.id.slice("leaderboardMessage_".length),
-      channelId: item.value?.channelId,
-      page: Number(item.value?.page) || 0,
-      key: item.id
-    }))
-    .filter(item => item.channelId);
-
-  const savedState = await db.get(LEADERBOARD_STATE_KEY).catch(() => null);
-  const candidates = [];
-  if (savedState?.messageId && savedState?.channelId) candidates.push({
-    messageId: String(savedState.messageId),
-    channelId: String(savedState.channelId),
-    page: Number(savedState.page) || 0,
-    key: "leaderboardMessage_" + String(savedState.messageId)
-  });
-  for (const item of legacy) {
-    if (!candidates.some(candidate => candidate.messageId === item.messageId)) candidates.push(item);
-  }
-
-  // Only restore leaderboard messages from the configured destination channel.
-  // Old records from previous test channels must never become the active board.
-  for (const item of candidates.filter(candidate => String(candidate.channelId) === LEADERBOARD_CHANNEL_ID)) {
-    let channel = null;
-    try {
-      channel = await client.channels.fetch(item.channelId);
-      if (!channel?.messages) throw new Error("Saved leaderboard channel is unavailable.");
-      let message;
-      try {
-        message = await channel.messages.fetch(item.messageId);
-      } catch (fetchError) {
-        if (Number(fetchError.code) !== 10008) throw fetchError;
-        // The stored ID may be stale while the actual leaderboard still exists.
-        // Search recent history in the same channel before discarding its tracking.
-        message = await findRecentLeaderboardMessage(channel);
-        if (!message) throw fetchError;
-        console.log("Recovered leaderboard by scanning channel history:", {
-          oldMessageId: item.messageId, recoveredMessageId: message.id, channelId: channel.id
-        });
-      }
-      await saveLeaderboardTracking(message, item.page);
-      await pruneOldLeaderboardTracking(message.id);
-      console.log("Restored the single active leaderboard:", message.id);
-      return;
-    } catch (error) {
-      if (Number(error.code) === 10008 || Number(error.code) === 10003) {
-        await db.delete(item.key).catch(() => {});
-        console.warn("Ignored stale leaderboard record:", item.messageId, "Discord code:", error.code);
-      } else {
-        console.error("Could not restore leaderboard record:", item.messageId, error.message);
-      }
-    }
-  }
-
   leaderboardMessages.clear();
-  await db.delete(LEADERBOARD_STATE_KEY).catch(() => {});
-  await pruneOldLeaderboardTracking(null);
-  // No tracked leaderboard survived: publish one canonical message automatically
-  // in the configured channel. This is the only automatic creation path.
-  const channel = await client.channels.fetch(LEADERBOARD_CHANNEL_ID);
-  // Discord.js TextChannel exposes send() on the channel itself; messages is a MessageManager.
-  if (!channel || typeof channel.isTextBased !== "function" || !channel.isTextBased() || typeof channel.send !== "function") {
-    throw new Error("Leaderboard destination is not a sendable text channel: " + LEADERBOARD_CHANNEL_ID);
+  const savedState=await db.get(LEADERBOARD_STATE_KEY).catch(()=>null);
+  if(!savedState?.messageId || String(savedState.channelId)!==LEADERBOARD_CHANNEL_ID) {
+    await pruneOldLeaderboardTracking(null);
+    console.log("No saved leaderboard message; waiting for /leaderboard.");
+    return;
   }
-  const entries = await getLeaderboardEntries();
-  // If tracking was lost but the bot's leaderboard still exists in this channel,
-  // adopt and edit it instead of posting a duplicate.
-  let message = await findRecentLeaderboardMessage(channel);
-  const payload = {
-    embeds: [await buildLeaderboardEmbed(entries, 0)],
-    components: [buildLeaderboardButtons(0, entries.length)],
-    allowedMentions: { parse: [] }
-  };
-  if (message) {
-    await message.edit(payload);
-    console.log("Adopted existing leaderboard in configured channel:", message.id);
-  } else {
-    message = await channel.send(payload);
-    console.log("Automatically created the canonical leaderboard:", {
-      messageId: message.id, channelId: message.channelId
-    });
+  try {
+    const channel=await client.channels.fetch(LEADERBOARD_CHANNEL_ID);
+    if(!channel?.messages) throw new Error("Leaderboard channel is unavailable.");
+    const message=await channel.messages.fetch(String(savedState.messageId));
+    await saveLeaderboardTracking(message,0);
+    await pruneOldLeaderboardTracking(message.id);
+    console.log("Restored leaderboard message:",message.id);
+  } catch(error) {
+    if(Number(error.code)===10008 || Number(error.code)===10003) {
+      await db.delete(LEADERBOARD_STATE_KEY).catch(()=>{});
+      await pruneOldLeaderboardTracking(null);
+      console.warn("Saved leaderboard no longer exists; waiting for /leaderboard.");
+      return;
+    }
+    throw error;
   }
-  await saveLeaderboardTracking(message, 0);
-  await pruneOldLeaderboardTracking(message.id);
 }
-
 async function formatMemberList(userIds) {
   if (!userIds.length) return "لا يوجد";
   const lines = await Promise.all(userIds.map(id => formatDiscordMemberLabel(id)));
@@ -1401,6 +1341,27 @@ client.on(Events.InteractionCreate, async interaction => {
     }
     return;
   }
+  if (interaction.isChatInputCommand() && interaction.commandName === "leaderboard") {
+    try {
+      await interaction.deferReply({ephemeral:true});
+      const channel=await client.channels.fetch(LEADERBOARD_CHANNEL_ID);
+      if(!channel || typeof channel.send!=="function" || !channel.isTextBased()) throw new Error("Leaderboard destination is not a sendable text channel: "+LEADERBOARD_CHANNEL_ID);
+      const entries=await getLeaderboardEntries();
+      const payload={embeds:[await buildLeaderboardEmbed(entries)],allowedMentions:{parse:[]}};
+      let message=await findRecentLeaderboardMessage(channel);
+      if(message) await message.edit(payload); else message=await channel.send(payload);
+      await saveLeaderboardTracking(message,0);
+      await pruneOldLeaderboardTracking(message.id);
+      await interaction.editReply("✅ تم إرسال الـ Leaderboard بنجاح.");
+      console.log("Leaderboard command completed:",{messageId:message.id,channelId:message.channelId,entries:entries.length});
+    } catch(error) {
+      console.error("Leaderboard command failed:",error);
+      const response="❌ مقدرتش أرسل الـ Leaderboard. راجع صلاحيات الروم والـ Deploy Logs.";
+      if(interaction.deferred||interaction.replied) await interaction.editReply(response).catch(()=>{});
+      else await interaction.reply({content:response,ephemeral:true}).catch(()=>{});
+    }
+    return;
+  }
   if (interaction.isChatInputCommand() && interaction.commandName === "register") {
     try { await createRegistrationPanel(interaction); }
     catch (error) { console.error("Registration panel failed:", error); await interaction.reply({ content: "❌ مقدرتش أنشئ رسالة التسجيل.", ephemeral: true }).catch(() => {}); }
@@ -1484,105 +1445,6 @@ client.on(Events.InteractionCreate, async interaction => {
     return;
   }
   if (!interaction.isButton()) return;
-  if (interaction.customId.startsWith("leaderboard_prev:") || interaction.customId.startsWith("leaderboard_next:")) {
-    const [action, pageText] = interaction.customId.split(":");
-    const currentPage = Math.max(0, Number(pageText) || 0);
-    const messageId = interaction.message?.id;
-    if (!messageId) {
-      await interaction.reply({ content: "❌ مش قادر أحدد رسالة الـ Leaderboard.", ephemeral: true }).catch(() => {});
-      return;
-    }
-    if (leaderboardRefreshLocks.has(messageId)) {
-      await interaction.reply({ content: "⏳ التحديث شغال بالفعل، استنى لحظة.", ephemeral: true }).catch(() => {});
-      return;
-    }
-
-    leaderboardRefreshLocks.add(messageId);
-    try {
-      // Build the next page first, then use Discord's component update callback
-      // to edit the source message in one operation (no deferUpdate + second REST edit).
-      const entries = await getLeaderboardEntries();
-      if (!entries.length) {
-        await interaction.followUp({
-          content: "⚠️ مفيش بيانات حضور كافية لتغيير الصفحة. الـ Leaderboard محفوظ زي ما هو.",
-          ephemeral: true
-        }).catch(() => {});
-        return;
-      }
-
-      const pages = Math.max(1, Math.ceil(entries.length / 10));
-      const page = Math.min(Math.max(0, currentPage + (action === "leaderboard_next" ? 1 : -1)), pages - 1);
-      const embed = await buildLeaderboardEmbed(entries, page);
-      const components = [buildLeaderboardButtons(page, entries.length)];
-
-      // Update the exact message that owns the clicked button in the interaction
-      // callback itself. This avoids a second message-edit request and never sends
-      // or deletes a replacement message.
-      await interaction.update({
-        embeds: [embed],
-        components,
-        allowedMentions: { parse: [] }
-      });
-      await saveLeaderboardTracking(interaction.message, page);
-      console.log("Leaderboard page updated in-place:", { messageId, page, pages });
-    } catch (error) {
-      console.error("Leaderboard page action failed:", {
-        messageId,
-        channelId: interaction.channelId,
-        message: error.message,
-        code: error.code,
-        status: error.status,
-        stack: error.stack
-      });
-
-      if (Number(error.code) === 10008) {
-        // A stale button can remain in a cached/client view after its message is gone.
-        // Try to locate the canonical leaderboard in this same channel and edit that
-        // existing message; never create a replacement from a button interaction.
-        let recovered = null;
-        try {
-          recovered = await findRecentLeaderboardMessage(interaction.channel);
-          if (recovered && recovered.id !== messageId) {
-            const entries = await getLeaderboardEntries();
-            const pages = Math.max(1, Math.ceil(entries.length / 10));
-            const safePage = Math.min(Math.max(0, currentPage + (action === "leaderboard_next" ? 1 : -1)), pages - 1);
-            await recovered.edit({
-              embeds: [await buildLeaderboardEmbed(entries, safePage)],
-              components: [buildLeaderboardButtons(safePage, entries.length)],
-              allowedMentions: { parse: [] }
-            });
-            await saveLeaderboardTracking(recovered, safePage);
-            await pruneOldLeaderboardTracking(recovered.id);
-            await interaction.followUp({
-              content: "✅ لقيت رسالة الـ Leaderboard الحالية وحدّثتها. استخدم أزرار الرسالة الحالية بعد كده.",
-              ephemeral: true
-            }).catch(() => {});
-            return;
-          }
-        } catch (recoveryError) {
-          console.error("Leaderboard recovery after stale button failed:", recoveryError.message);
-        }
-        await interaction.followUp({
-          content: "⚠️ الرسالة المرتبطة بالزر مش موجودة، ومفيش رسالة Leaderboard تانية موجودة في نفس القناة أقدر أعدّلها. استخدم /leaderboard مرة واحدة لإنشاء الرسالة الأساسية، وبعدها استخدم أزرارها.",
-          ephemeral: true
-        }).catch(() => {});
-      } else if (interaction.deferred || interaction.replied) {
-        await interaction.followUp({
-          content: "❌ مقدرتش أغيّر صفحة الـ Leaderboard. راجع Deploy Logs.",
-          ephemeral: true
-        }).catch(() => {});
-      } else {
-        await interaction.reply({
-          content: "❌ مقدرتش أغيّر صفحة الـ Leaderboard. راجع Deploy Logs.",
-          ephemeral: true
-        }).catch(() => {});
-      }
-    } finally {
-      leaderboardRefreshLocks.delete(messageId);
-    }
-    return;
-  }
-
   const validButtons = [
     "attendance_clock_in",
     "attendance_clock_out",
@@ -1735,6 +1597,7 @@ client.on(Events.InteractionCreate, async interaction => {
 
 async function registerLeaderboardCommand(){
   const commands = [
+    new SlashCommandBuilder().setName("leaderboard").setDescription("Show the full staff attendance leaderboard"),
     new SlashCommandBuilder().setName("users").setDescription("List all Discord users linked to Kick accounts"),
     new SlashCommandBuilder().setName("total").setDescription("Total moderation statistics").addSubcommand(sub => sub.setName("action").setDescription("Show total bans and timeouts for all Kick moderators")),
     new SlashCommandBuilder().setName("register").setDescription("Post the Kick moderator registration panel"),
@@ -1746,8 +1609,6 @@ async function registerLeaderboardCommand(){
   for(const guild of client.guilds.cache.values()){
     try {
       const existing = await guild.commands.fetch();
-      const obsoleteLeaderboardCommand = existing.find(item => item.name === "leaderboard");
-      if (obsoleteLeaderboardCommand) await obsoleteLeaderboardCommand.delete();
       for (const command of commands) {
         const old = existing.find(item => item.name === command.name);
         if (old) await old.edit(command);
