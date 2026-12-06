@@ -692,9 +692,26 @@ async function refreshLeaderboardMessages(){
       console.log("Leaderboard auto-updated:",id);
     }catch(error){
       if(Number(error.code)===10008){
-        leaderboardMessages.delete(id);
-        await db.delete("leaderboardMessage_"+id).catch(()=>{});
-        console.warn("Leaderboard message was deleted outside the bot; stopped tracking it:",id);
+        try {
+          const channel = await client.channels.fetch(item.channelId || item.message.channelId);
+          if (!channel || !channel.isTextBased() || !channel.send) throw new Error("Cannot recreate leaderboard: channel unavailable.");
+          const pages = Math.max(1, Math.ceil(entries.length / 10));
+          const page = Math.min(Number(item.page) || 0, pages - 1);
+          const replacement = await channel.send({
+            embeds:[await buildLeaderboardEmbed(entries,page)],
+            components:[buildLeaderboardButtons(page,entries.length)],
+            allowedMentions:{parse:[]}
+          });
+          leaderboardMessages.delete(id);
+          await db.delete("leaderboardMessage_"+id).catch(()=>{});
+          leaderboardMessages.set(replacement.id,{message:replacement,channelId:channel.id,page});
+          await db.set("leaderboardMessage_"+replacement.id,{channelId:channel.id,page});
+          console.warn("Recreated deleted leaderboard during auto-refresh:",{oldMessageId:id,newMessageId:replacement.id});
+        } catch (recreateError) {
+          console.error("Could not recreate deleted leaderboard:",{messageId:id,message:recreateError.message,code:recreateError.code});
+          leaderboardMessages.delete(id);
+          await db.delete("leaderboardMessage_"+id).catch(()=>{});
+        }
       }else{
         console.error("Leaderboard auto-refresh failed; will retry next minute:",{
           messageId:id,message:error.message,code:error.code,status:error.status
@@ -723,9 +740,31 @@ async function restoreLeaderboardMessages(){
       leaderboardMessages.set(messageId,{message,channelId,page});
       console.log("Restored leaderboard auto-refresh tracking:",messageId);
     }catch(error){
-      if(Number(error.code)===10008 || Number(error.code)===10003){
+      if(Number(error.code)===10008){
+        try {
+          const channel = await client.channels.fetch(channelId);
+          const entries = await getLeaderboardEntries();
+          if (!channel || !channel.isTextBased() || !channel.send || !entries.length) {
+            throw new Error("Cannot restore deleted leaderboard: channel unavailable or no entries.");
+          }
+          const pages = Math.max(1, Math.ceil(entries.length / 10));
+          const safePage = Math.min(page, pages - 1);
+          const replacement = await channel.send({
+            embeds:[await buildLeaderboardEmbed(entries,safePage)],
+            components:[buildLeaderboardButtons(safePage,entries.length)],
+            allowedMentions:{parse:[]}
+          });
+          await db.delete(item.id).catch(()=>{});
+          await db.set("leaderboardMessage_"+replacement.id,{channelId:channel.id,page:safePage});
+          leaderboardMessages.set(replacement.id,{message:replacement,channelId:channel.id,page:safePage});
+          console.warn("Recreated missing leaderboard during startup:",{oldMessageId:messageId,newMessageId:replacement.id});
+        } catch (recreateError) {
+          console.error("Could not recreate missing leaderboard during startup:",messageId,recreateError.message);
+          await db.delete(item.id).catch(()=>{});
+        }
+      }else if(Number(error.code)===10003){
         await db.delete(item.id).catch(()=>{});
-        console.warn("Removed stale leaderboard tracking record:",messageId);
+        console.warn("Removed leaderboard tracking for deleted channel:",messageId);
       }else{
         console.error("Could not restore leaderboard tracking:",messageId,error.message);
       }
@@ -1453,18 +1492,22 @@ client.on(Events.InteractionCreate, async interaction => {
       }
 
       if(targetMessage){
-        // Discord channel-message edit is independent of the interaction webhook.
-        await targetMessage.edit({
-          embeds:[updatedEmbed],
-          components:updatedComponents,
-          allowedMentions:{parse:[]}
-        });
-        leaderboardMessages.set(messageId,{message:targetMessage,channelId:channel.id,page});
-        await db.set("leaderboardMessage_"+messageId,{channelId:channel.id,page});
-        console.log("Leaderboard page changed:",{messageId,page,pages});
-      } else {
-        // If the original was deleted while the click was being handled,
-        // recreate it rather than leaving the leaderboard blank.
+        try {
+          await targetMessage.edit({
+            embeds:[updatedEmbed],
+            components:updatedComponents,
+            allowedMentions:{parse:[]}
+          });
+          leaderboardMessages.set(messageId,{message:targetMessage,channelId:channel.id,page});
+          await db.set("leaderboardMessage_"+messageId,{channelId:channel.id,page});
+          console.log("Leaderboard page changed:",{messageId,page,pages});
+        } catch (editError) {
+          // The message may be deleted between fetch() and edit().
+          if (Number(editError.code) !== 10008) throw editError;
+          targetMessage = null;
+        }
+      }
+      if(!targetMessage){
         const replacementMessage = await channel.send({
           embeds:[updatedEmbed],
           components:updatedComponents,
@@ -1475,10 +1518,10 @@ client.on(Events.InteractionCreate, async interaction => {
         leaderboardMessages.set(replacementMessage.id,{message:replacementMessage,channelId:channel.id,page});
         await db.set("leaderboardMessage_"+replacementMessage.id,{channelId:channel.id,page});
         await interaction.followUp({
-          content:"⚠️ رسالة الـ Leaderboard القديمة اتحذفت، فأنشأت رسالة جديدة بالتحديث.",
+          content:"⚠️ رسالة الـ Leaderboard القديمة مش موجودة، فأنشأت رسالة جديدة بالتحديث.",
           ephemeral:true
         }).catch(()=>{});
-        console.warn("Recreated deleted leaderboard message after pagination:",{oldMessageId:messageId,newMessageId:replacementMessage.id});
+        console.warn("Recreated missing leaderboard message after pagination:",{oldMessageId:messageId,newMessageId:replacementMessage.id});
       }
     }catch(error){
       console.error("Leaderboard page action failed:",{
