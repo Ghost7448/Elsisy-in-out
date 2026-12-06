@@ -1499,10 +1499,8 @@ client.on(Events.InteractionCreate, async interaction => {
 
     leaderboardRefreshLocks.add(messageId);
     try {
-      // Acknowledge the component immediately. Slow Supabase reads must not let
-      // Discord expire the interaction before the page edit is attempted.
-      await interaction.deferUpdate();
-
+      // Build the next page first, then use Discord's component update callback
+      // to edit the source message in one operation (no deferUpdate + second REST edit).
       const entries = await getLeaderboardEntries();
       if (!entries.length) {
         await interaction.followUp({
@@ -1517,14 +1515,15 @@ client.on(Events.InteractionCreate, async interaction => {
       const embed = await buildLeaderboardEmbed(entries, page);
       const components = [buildLeaderboardButtons(page, entries.length)];
 
-      // Edit the exact message attached to this button interaction. Never send
-      // a replacement message from pagination.
-      const updatedMessage = await interaction.message.edit({
+      // Update the exact message that owns the clicked button in the interaction
+      // callback itself. This avoids a second message-edit request and never sends
+      // or deletes a replacement message.
+      await interaction.update({
         embeds: [embed],
         components,
         allowedMentions: { parse: [] }
       });
-      await saveLeaderboardTracking(updatedMessage, page);
+      await saveLeaderboardTracking(interaction.message, page);
       console.log("Leaderboard page updated in-place:", { messageId, page, pages });
     } catch (error) {
       console.error("Leaderboard page action failed:", {
