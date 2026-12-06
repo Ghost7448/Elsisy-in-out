@@ -166,7 +166,7 @@ let kickEventsSubscribed = false;
 // from overwriting one another and losing chat history.
 const recentMessageQueues = new Map();
 const DEFAULT_MODERATION_BAD_WORDS = [
-  "غبي", "حمار", "كلب", "وسخ", "قذر", "حقير", "تافه", "متخلف"
+  "غبي", "حمار", "كلب", "وسخ", "قذر", "حقير", "تافه", "متخلف", "متناك"
 ];
 const MODERATION_BAD_WORDS = [...new Set([
   ...DEFAULT_MODERATION_BAD_WORDS,
@@ -185,9 +185,9 @@ function formatMemberMessage(value) {
   if (!message) return green + "(رسالة فارغة)" + reset;
 
   const terms = MODERATION_BAD_WORDS.slice().sort((a, b) => b.length - a.length).map(escapeRegExp);
-  if (!terms.length) return green + message + reset;
-
-  const matcher = new RegExp("(?<![\\p{L}\\p{N}])(" + terms.join("|") + ")(?![\\p{L}\\p{N}])", "giu");
+  // Also flag censored/filtered words such as ****, ***, or *****.
+  const patterns = ["\\*{2,}", ...terms];
+  const matcher = new RegExp("(?<![\\p{L}\\p{N}])(" + patterns.join("|") + ")(?![\\p{L}\\p{N}])", "giu");
   let output = "";
   let cursor = 0;
   for (const match of message.matchAll(matcher)) {
