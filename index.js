@@ -162,6 +162,60 @@ let kickWebhookPublicKeyFetchedAt = 0;
 let webhookServer = null;
 let kickEventsSubscribed = false;
 
+// Serialize per-user message writes to prevent concurrent webhook requests
+// from overwriting one another and losing chat history.
+const recentMessageQueues = new Map();
+const DEFAULT_MODERATION_BAD_WORDS = [
+  "غبي", "حمار", "كلب", "وسخ", "قذر", "حقير", "تافه", "متخلف"
+];
+const MODERATION_BAD_WORDS = [...new Set([
+  ...DEFAULT_MODERATION_BAD_WORDS,
+  ...(process.env.MODERATION_BAD_WORDS || "").split(",")
+].map(word => word.trim()).filter(Boolean))];
+
+function escapeRegExp(value) {
+  return value.replace(/[.*+?^$()|[\]\\]/g, "\\let kickEventsSubscribed = false;");
+}
+
+function formatMemberMessage(value) {
+  const message = safeLogText(value, 125).replace(/[\\r\\n]+/g, " ").replace(/\\s+/g, " ").trim();
+  const green = "\\u001b[2;32m";
+  const red = "\\u001b[2;31m";
+  const reset = "\\u001b[0m";
+  if (!message) return green + "(رسالة فارغة)" + reset;
+
+  const terms = MODERATION_BAD_WORDS.slice().sort((a, b) => b.length - a.length).map(escapeRegExp);
+  if (!terms.length) return green + message + reset;
+
+  const matcher = new RegExp("(?<![\\\\p{L}\\\\p{N}])(" + terms.join("|") + ")(?![\\\\p{L}\\\\p{N}])", "giu");
+  let output = "";
+  let cursor = 0;
+  for (const match of message.matchAll(matcher)) {
+    output += green + message.slice(cursor, match.index) + red + match[0];
+    cursor = match.index + match[0].length;
+  }
+  output += green + message.slice(cursor) + reset;
+  return output;
+}
+
+async function appendRecentKickMessage(userId, entry) {
+  const previous = recentMessageQueues.get(userId) || Promise.resolve();
+  const current = previous.catch(() => {}).then(async () => {
+    const key = "kickRecentMessages_" + userId;
+    const stored = await db.get(key).catch(() => []);
+    const history = Array.isArray(stored) ? stored : [];
+    history.push(entry);
+    await db.set(key, history.slice(-5));
+  });
+  recentMessageQueues.set(userId, current);
+  try {
+    await current;
+  } finally {
+    if (recentMessageQueues.get(userId) === current) recentMessageQueues.delete(userId);
+  }
+}
+
+
 async function getKickWebhookPublicKey() {
   if (kickWebhookPublicKey && Date.now() - kickWebhookPublicKeyFetchedAt < 21600000) return kickWebhookPublicKey;
   const response = await fetch("https://api.kick.com/public/v1/public-key");
@@ -203,7 +257,7 @@ async function sendModerationActionLog(payload, eventMessageId) {
   const createdAt = metadata.created_at || new Date().toISOString(), expiresAt = metadata.expires_at || null, isTimeout = Boolean(expiresAt);
   const history = userId ? ((await db.get("kickRecentMessages_" + userId).catch(() => [])) || []) : [];
   const memberLog = history.length
-    ? history.slice(-5).map((m, i) => "**" + (i + 1) + ". " + safeLogText(m.username, 60) + ":** " + safeLogText(m.content, 700)).join("\n").slice(0, 1024)
+    ? "```ansi\n" + history.slice(-5).map((m, i) => ["١", "٢", "٣", "٤", "٥"][i] + ". " + formatMemberMessage(m.content)).join("\n") + "\n```"
     : "لا توجد رسائل محفوظة لهذا العضو قبل تنفيذ العقوبة.";
   const embed = new EmbedBuilder().setColor(isTimeout ? 0xf1c40f : 0xe74c3c).setTitle("🛡️ Moderation Action")
     .addFields(
@@ -229,9 +283,11 @@ async function processKickWebhook(req, rawBody) {
   if (eventType === "chat.message.sent") {
     const sender = payload.sender || {}, userId = sender.user_id ? String(sender.user_id) : "";
     if (userId) {
-      const key = "kickRecentMessages_" + userId, history = (await db.get(key).catch(() => [])) || [];
-      history.push({ username: sender.username || "Unknown", content: String(payload.content || ""), created_at: payload.created_at || new Date().toISOString() });
-      await db.set(key, history.slice(-5));
+      await appendRecentKickMessage(userId, {
+        username: sender.username || "Unknown",
+        content: String(payload.content || ""),
+        created_at: payload.created_at || new Date().toISOString()
+      });
     }
   } else if (eventType === "moderation.banned") {
     await sendModerationActionLog(payload, eventId);
