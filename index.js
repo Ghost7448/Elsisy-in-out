@@ -779,12 +779,23 @@ async function handleStaffCommand(interaction) {
     await interaction.reply({ content: "❌ صيغة الوقت غير صحيحة. استخدم مثلًا: 30m أو 2h أو 1d12h.", ephemeral: true });
     return true;
   }
-  const current = Number(await db.get("totalWorkMs_" + userId)) || 0;
-  const next = name === "addtime" ? current + amount : Math.max(0, current - amount);
-  await db.set("totalWorkMs_" + userId, next);
+  const currentTotal = await getMemberWorkMs(userId);
+  const nextTotal = name === "addtime" ? currentTotal + amount : Math.max(0, currentTotal - amount);
+  const storedTotal = Number(await db.get("totalWorkMs_" + userId)) || 0;
+  const status = await db.get("status_" + userId);
+  const shiftStart = Number(await db.get("shiftStart_" + userId)) || 0;
+  const breakStart = Number(await db.get("breakStart_" + userId)) || 0;
+  const activeContribution = Math.max(0, currentTotal - storedTotal);
+  if (nextTotal >= activeContribution) {
+    await db.set("totalWorkMs_" + userId, nextTotal - activeContribution);
+  } else {
+    await db.set("totalWorkMs_" + userId, 0);
+    if (status === "working" && shiftStart) await db.set("shiftStart_" + userId, Date.now() - nextTotal);
+    else if (status === "break" && breakStart) await db.set("shiftStart_" + userId, breakStart - nextTotal);
+  }
   await updateBoard().catch(error => console.error("Attendance board update after manual time adjustment failed:", error));
   await interaction.reply({
-    content: (name === "addtime" ? "✅ تمت إضافة " : "✅ تم خصم ") + formatWorkDuration(amount) + " " + (name === "addtime" ? "للعضو " : "من العضو ") + member + ".\n**الإجمالي المسجل:** " + formatWorkDuration(await getMemberWorkMs(userId)),
+    content: (name === "addtime" ? "✅ تمت إضافة " : "✅ تم خصم ") + formatWorkDuration(amount) + " " + (name === "addtime" ? "للعضو " : "من العضو ") + member + ".\n**الإجمالي الجديد:** " + formatWorkDuration(await getMemberWorkMs(userId)),
     ephemeral: true
   });
   return true;
