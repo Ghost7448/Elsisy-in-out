@@ -12,6 +12,8 @@ const {
 } = require("discord.js");
 
 const db = require("./database");
+const http = require("node:http");
+const crypto = require("node:crypto");
 
 // ================= CONFIG =================
 
@@ -29,6 +31,8 @@ const KICK_USERNAME = (
 
 const KICK_CLIENT_ID = process.env.KICK_CLIENT_ID;
 const KICK_CLIENT_SECRET = process.env.KICK_CLIENT_SECRET;
+const MODERATION_LOG_CHANNEL_ID = process.env.MODERATION_LOG_CHANNEL_ID || "";
+const KICK_WEBHOOK_PATH = process.env.KICK_WEBHOOK_PATH || "/kick/webhook";
 // Check Kick live status every 5 seconds by default.
 // Keep a 5-second floor to avoid excessive API polling.
 const KICK_API_POLL_MS = Math.max(
@@ -148,7 +152,127 @@ async function fetchKickLiveStatus() {
     "https://api.kick.com/public/v1/users/livestreams?user_id=" +
     encodeURIComponent(String(kickBroadcasterUserId));
   const liveResult = await kickApiRequest(liveUrl);
+  if (!kickEventsSubscribed) { try { await ensureKickEventSubscriptions(); } catch (error) { console.error("Could not subscribe to Kick moderation/chat webhooks:", error.message); } }
   return Array.isArray(liveResult.data) && liveResult.data.length > 0;
+}
+
+// ================= KICK WEBHOOKS / MODERATION LOGS =================
+let kickWebhookPublicKey = null;
+let kickWebhookPublicKeyFetchedAt = 0;
+let webhookServer = null;
+let kickEventsSubscribed = false;
+
+async function getKickWebhookPublicKey() {
+  if (kickWebhookPublicKey && Date.now() - kickWebhookPublicKeyFetchedAt < 21600000) return kickWebhookPublicKey;
+  const response = await fetch("https://api.kick.com/public/v1/public-key");
+  if (!response.ok) throw new Error("Could not fetch Kick webhook public key: HTTP " + response.status);
+  const raw = await response.text();
+  let key = raw.trim();
+  try { const parsed = JSON.parse(raw); key = parsed.public_key || parsed.data?.public_key || parsed.data || raw; if (typeof key !== "string") key = raw; } catch {}
+  if (!key.includes("BEGIN PUBLIC KEY")) throw new Error("Kick public-key endpoint returned an unexpected format.");
+  kickWebhookPublicKey = key;
+  kickWebhookPublicKeyFetchedAt = Date.now();
+  return key;
+}
+
+async function verifyKickWebhook(req, rawBody) {
+  const messageId = req.headers["kick-event-message-id"];
+  const timestamp = req.headers["kick-event-message-timestamp"];
+  const signature = req.headers["kick-event-signature"];
+  if (!messageId || !timestamp || !signature) return false;
+  const key = await getKickWebhookPublicKey();
+  const signed = Buffer.from(String(messageId) + "." + String(timestamp) + "." + rawBody.toString("utf8"));
+  return crypto.verify("RSA-SHA256", signed, key, Buffer.from(String(signature), "base64"));
+}
+
+function safeLogText(value, max = 900) {
+  return String(value ?? "غير متاح").replace(/@/g, "@\u200b").replace(/\x60{3}/g, "'''").slice(0, max) || "غير متاح";
+}
+
+function formatModerationDuration(start, end) {
+  const ms = Math.max(0, new Date(end).getTime() - new Date(start).getTime());
+  if (!Number.isFinite(ms) || !ms) return "غير محددة";
+  const total = Math.round(ms / 60000), days = Math.floor(total / 1440), hours = Math.floor((total % 1440) / 60), minutes = total % 60;
+  return [days ? days + " يوم" : "", hours ? hours + " ساعة" : "", minutes ? minutes + " دقيقة" : ""].filter(Boolean).join(" ") || "أقل من دقيقة";
+}
+
+async function sendModerationActionLog(payload, eventMessageId) {
+  if (!MODERATION_LOG_CHANNEL_ID) { console.warn("Moderation log skipped: MODERATION_LOG_CHANNEL_ID is not configured."); return; }
+  const moderator = payload.moderator || {}, target = payload.banned_user || {}, metadata = payload.metadata || {};
+  const userId = target.user_id ? String(target.user_id) : "";
+  const createdAt = metadata.created_at || new Date().toISOString(), expiresAt = metadata.expires_at || null, isTimeout = Boolean(expiresAt);
+  const history = userId ? ((await db.get("kickRecentMessages_" + userId).catch(() => [])) || []) : [];
+  const memberLog = history.length
+    ? history.slice(-5).map((m, i) => "**" + (i + 1) + ". " + safeLogText(m.username, 60) + ":** " + safeLogText(m.content, 700)).join("\n").slice(0, 1024)
+    : "لا توجد رسائل محفوظة لهذا العضو قبل تنفيذ العقوبة.";
+  const embed = new EmbedBuilder().setColor(isTimeout ? 0xf1c40f : 0xe74c3c).setTitle("🛡️ Moderation Action")
+    .addFields(
+      { name: "Action", value: isTimeout ? "TIMEOUT" : "BAN", inline: true },
+      { name: "Mod", value: safeLogText(moderator.username, 100), inline: true },
+      { name: "User", value: safeLogText(target.username, 100), inline: true },
+      { name: "السبب", value: safeLogText(metadata.reason || "لم يتم تحديد سبب", 1000), inline: false },
+      { name: "المدة", value: isTimeout ? formatModerationDuration(createdAt, expiresAt) : "دائم", inline: true },
+      { name: "Member Log • آخر 5 رسائل", value: memberLog, inline: false }
+    ).setFooter({ text: "Kick Moderation • " + String(eventMessageId || "").slice(0, 24) }).setTimestamp(new Date(createdAt));
+  const channel = await client.channels.fetch(MODERATION_LOG_CHANNEL_ID);
+  if (!channel || !channel.isTextBased() || !channel.send) throw new Error("MODERATION_LOG_CHANNEL_ID is inaccessible or not a text channel.");
+  await channel.send({ embeds: [embed], allowedMentions: { parse: [] } });
+}
+
+async function processKickWebhook(req, rawBody) {
+  if (!await verifyKickWebhook(req, rawBody)) throw Object.assign(new Error("Invalid Kick webhook signature."), { statusCode: 401 });
+  const eventId = String(req.headers["kick-event-message-id"] || ""), eventType = String(req.headers["kick-event-type"] || "");
+  const payload = JSON.parse(rawBody.toString("utf8"));
+  if (eventId && await db.get("kickWebhookSeen_" + eventId)) return { duplicate: true };
+  const broadcasterId = String(payload.broadcaster?.user_id || "");
+  if (kickBroadcasterUserId && broadcasterId && broadcasterId !== String(kickBroadcasterUserId)) return { ignored: true };
+  if (eventType === "chat.message.sent") {
+    const sender = payload.sender || {}, userId = sender.user_id ? String(sender.user_id) : "";
+    if (userId) {
+      const key = "kickRecentMessages_" + userId, history = (await db.get(key).catch(() => [])) || [];
+      history.push({ username: sender.username || "Unknown", content: String(payload.content || ""), created_at: payload.created_at || new Date().toISOString() });
+      await db.set(key, history.slice(-5));
+    }
+  } else if (eventType === "moderation.banned") {
+    await sendModerationActionLog(payload, eventId);
+  }
+  if (eventId) await db.set("kickWebhookSeen_" + eventId, true);
+  return { processed: true, eventType };
+}
+
+function startKickWebhookServer() {
+  if (webhookServer) return;
+  webhookServer = http.createServer(async (req, res) => {
+    const url = new URL(req.url || "/", "http://localhost");
+    if (req.method === "GET" && url.pathname === "/health") { res.writeHead(200, { "content-type": "application/json" }); res.end(JSON.stringify({ ok: true })); return; }
+    if (req.method !== "POST" || url.pathname !== KICK_WEBHOOK_PATH) { res.writeHead(404); res.end("Not found"); return; }
+    try {
+      const chunks = []; let size = 0;
+      for await (const chunk of req) { size += chunk.length; if (size > 1048576) { res.writeHead(413); res.end("Payload too large"); return; } chunks.push(chunk); }
+      const result = await processKickWebhook(req, Buffer.concat(chunks));
+      res.writeHead(200, { "content-type": "application/json" }); res.end(JSON.stringify({ ok: true, ...result }));
+    } catch (error) {
+      console.error("Kick webhook processing failed:", { eventType: req.headers["kick-event-type"], message: error.message, statusCode: error.statusCode });
+      res.writeHead(error.statusCode || 500, { "content-type": "application/json" });
+      res.end(JSON.stringify({ ok: false, error: error.statusCode === 401 ? "Invalid signature" : "Webhook processing failed" }));
+    }
+  });
+  const port = Number(process.env.PORT) || 3000;
+  webhookServer.listen(port, "0.0.0.0", () => console.log("Kick webhook server listening on port", port, "path", KICK_WEBHOOK_PATH));
+}
+
+async function ensureKickEventSubscriptions() {
+  if (kickEventsSubscribed || !kickBroadcasterUserId) return;
+  const token = await getKickAccessToken();
+  const response = await fetch("https://api.kick.com/public/v1/events/subscriptions", {
+    method: "POST",
+    headers: { Authorization: "Bearer " + token, "Content-Type": "application/json", Accept: "application/json" },
+    body: JSON.stringify({ broadcaster_user_id: Number(kickBroadcasterUserId), events: [{ name: "chat.message.sent", version: 1 }, { name: "moderation.banned", version: 1 }], method: "webhook" })
+  });
+  const result = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error("Kick event subscription failed (" + response.status + "): " + (result.message || result.error || JSON.stringify(result)));
+  kickEventsSubscribed = true;
+  console.log("Kick webhook subscriptions active: chat.message.sent, moderation.banned.");
 }
 
 // ================= ATTENDANCE STATE =================
@@ -783,6 +907,8 @@ client.once(Events.ClientReady, async readyClient => {
     process.exit(1);
     return;
   }
+
+  startKickWebhookServer();
 
   await registerLeaderboardCommand();
 
