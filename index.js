@@ -278,11 +278,17 @@ async function sendModerationActionLog(payload, eventMessageId) {
   const moderator = payload.moderator || {}, target = payload.banned_user || {}, metadata = payload.metadata || {};
   const userId = target.user_id ? String(target.user_id) : "";
   const createdAt = metadata.created_at || new Date().toISOString();
-  const expiresAt = metadata.expires_at || null;
-  const isTimeout = Boolean(expiresAt);
+  const expiresAt = metadata.expires_at || payload.expires_at || null;
+  const expiresAtMs = expiresAt ? new Date(expiresAt).getTime() : NaN;
+  const isTimeout = Number.isFinite(expiresAtMs);
   const logChannelId = isTimeout ? TIMEOUT_LOG_CHANNEL_ID : BAN_LOG_CHANNEL_ID;
-  if (!logChannelId) { console.warn((isTimeout ? "Timeout" : "Ban") + " log skipped: configure " + (isTimeout ? "TIMEOUT_LOG_CHANNEL_ID" : "BAN_LOG_CHANNEL_ID") + "."); return; }
-  const durationMs = isTimeout ? Math.max(0, new Date(expiresAt).getTime() - new Date(createdAt).getTime()) : 0;
+  const requiredChannelEnv = isTimeout ? "TIMEOUT_LOG_CHANNEL_ID" : "BAN_LOG_CHANNEL_ID";
+  console.log("[Moderation] Received " + (isTimeout ? "TIMEOUT" : "BAN") +
+    " event; expires_at=" + (expiresAt || "null") + "; destination=" + (logChannelId || "NOT_CONFIGURED"));
+  if (!logChannelId) {
+    throw new Error(requiredChannelEnv + " is missing; moderation event was not marked as processed.");
+  }
+  const durationMs = isTimeout ? Math.max(0, expiresAtMs - new Date(createdAt).getTime()) : 0;
   const type = isTimeout ? "timeout" : "ban";
   const moderatorId = moderator.user_id || moderator.id || "";
   const countEventKey = eventMessageId ? "kickModerationCounted_" + eventMessageId : "";
