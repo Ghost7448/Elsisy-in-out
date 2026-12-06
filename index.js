@@ -724,8 +724,11 @@ async function restoreLeaderboardMessages(){
       console.log("Restored leaderboard auto-refresh tracking:",messageId);
     }catch(error){
       if(Number(error.code)===10008){
-        // Preserve the stored message ID. Do not send a replacement post on startup.
-        console.warn("Saved leaderboard message is missing; keeping its tracking record and not creating another:",messageId);
+        // Remove only the stale database tracking record, never the Discord message.
+        // This prevents the same deleted ID from being retried and logged on every restart.
+        await db.delete(item.id).catch(()=>{});
+        leaderboardMessages.delete(messageId);
+        console.warn("Removed stale leaderboard tracking for a message Discord no longer has:",messageId);
       }else if(Number(error.code)===10003){
         await db.delete(item.id).catch(()=>{});
         console.warn("Removed leaderboard tracking for deleted channel:",messageId);
@@ -1385,6 +1388,18 @@ client.on(Events.InteractionCreate, async interaction => {
         return;
       }
       const message=await channel.send({embeds:[await buildLeaderboardEmbed(entries,0)],components:[buildLeaderboardButtons(0,entries.length)]});
+
+      // Keep only the newest /leaderboard post in the LIVE refresh registry.
+      // Older Discord messages are not deleted; only their obsolete tracking records are retired.
+      for (const [oldId] of leaderboardMessages) {
+        if (oldId !== message.id) leaderboardMessages.delete(oldId);
+      }
+      const savedLeaderboardRecords = (await db.all()).filter(item => item.id.startsWith("leaderboardMessage_"));
+      for (const record of savedLeaderboardRecords) {
+        const trackedId = record.id.slice("leaderboardMessage_".length);
+        if (trackedId !== message.id) await db.delete(record.id).catch(() => {});
+      }
+
       leaderboardMessages.set(message.id,{message,channelId:message.channelId,page:0});
       await db.set("leaderboardMessage_"+message.id,{channelId:message.channelId,page:0});
     }catch(error){
@@ -1452,29 +1467,36 @@ client.on(Events.InteractionCreate, async interaction => {
       // Use the exact message that Discord attached to this button interaction.
       // Do not fetch it again through interaction.channel: that can resolve a stale/wrong
       // channel context and produce Unknown Message even while the clicked message is valid.
-      const targetMessage = interaction.message;
-      if (!targetMessage || targetMessage.id !== messageId || typeof targetMessage.edit !== "function") {
-        throw new Error("The clicked leaderboard message is unavailable in this interaction.");
+      const sourceMessage = interaction.message;
+      if (!sourceMessage || sourceMessage.id !== messageId || !sourceMessage.channel?.messages) {
+        throw new Error("The clicked leaderboard message or its channel is unavailable.");
       }
 
+      // Fetch a fresh message object from the exact channel attached to the interaction.
+      // This avoids editing a stale cached Message instance. It never creates a replacement.
+      let targetMessage;
       try {
-        await targetMessage.edit({
-          embeds:[updatedEmbed],
-          components:updatedComponents,
-          allowedMentions:{parse:[]}
-        });
-        leaderboardMessages.set(messageId,{message:targetMessage,channelId:targetMessage.channelId,page});
-        await db.set("leaderboardMessage_"+messageId,{channelId:targetMessage.channelId,page});
-        console.log("Leaderboard page changed on the clicked message:",{messageId,page,pages});
-      } catch (editError) {
-        if (Number(editError.code) !== 10008) throw editError;
-        // A genuinely deleted Discord message cannot be edited. Never send a replacement.
-        await interaction.followUp({
-          content:"⚠️ رسالة الـ Leaderboard اتحذفت من Discord؛ مش ممكن نعدّل رسالة محذوفة، ومش هبعت رسالة بديلة.",
-          ephemeral:true
-        }).catch(()=>{});
-        console.warn("Leaderboard pagination: clicked message no longer exists:",{messageId});
+        targetMessage = await sourceMessage.channel.messages.fetch(messageId);
+      } catch (fetchError) {
+        if (Number(fetchError.code) === 10008) {
+          await interaction.followUp({
+            content:"⚠️ Discord مش قادر يلاقي رسالة الـ Leaderboard دي؛ مفيش رسالة بديلة هتتبعت.",
+            ephemeral:true
+          }).catch(()=>{});
+          console.warn("Leaderboard pagination: source message is missing on fresh fetch:",{messageId});
+          return;
+        }
+        throw fetchError;
       }
+
+      await targetMessage.edit({
+        embeds:[updatedEmbed],
+        components:updatedComponents,
+        allowedMentions:{parse:[]}
+      });
+      leaderboardMessages.set(messageId,{message:targetMessage,channelId:targetMessage.channelId,page});
+      await db.set("leaderboardMessage_"+messageId,{channelId:targetMessage.channelId,page});
+      console.log("Leaderboard page changed after fresh message fetch:",{messageId,page,pages});
     }catch(error){
       console.error("Leaderboard page action failed:",{
         messageId,message:error.message,code:error.code,status:error.status,stack:error.stack
