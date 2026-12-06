@@ -269,13 +269,13 @@ function formatModerationDuration(start, end) {
 }
 
 async function sendModerationActionLog(payload, eventMessageId) {
-  const logChannelId = isTimeout ? TIMEOUT_LOG_CHANNEL_ID : BAN_LOG_CHANNEL_ID;
-  if (!logChannelId) { console.warn((isTimeout ? "Timeout" : "Ban") + " log skipped: configure " + (isTimeout ? "TIMEOUT_LOG_CHANNEL_ID" : "BAN_LOG_CHANNEL_ID") + "."); return; }
   const moderator = payload.moderator || {}, target = payload.banned_user || {}, metadata = payload.metadata || {};
   const userId = target.user_id ? String(target.user_id) : "";
   const createdAt = metadata.created_at || new Date().toISOString();
   const expiresAt = metadata.expires_at || null;
   const isTimeout = Boolean(expiresAt);
+  const logChannelId = isTimeout ? TIMEOUT_LOG_CHANNEL_ID : BAN_LOG_CHANNEL_ID;
+  if (!logChannelId) { console.warn((isTimeout ? "Timeout" : "Ban") + " log skipped: configure " + (isTimeout ? "TIMEOUT_LOG_CHANNEL_ID" : "BAN_LOG_CHANNEL_ID") + "."); return; }
   const durationMs = isTimeout ? Math.max(0, new Date(expiresAt).getTime() - new Date(createdAt).getTime()) : 0;
   const type = isTimeout ? "timeout" : "ban";
   const moderatorId = moderator.user_id || moderator.id || "";
@@ -318,7 +318,7 @@ async function sendModerationActionLog(payload, eventMessageId) {
       { name: "Member Log • آخر 5 رسائل", value: memberLog, inline: false }
     ).setFooter({ text: "Kick Moderation • " + String(eventMessageId || "").slice(0, 24) }).setTimestamp(new Date(createdAt));
   const channel = await client.channels.fetch(logChannelId);
-  if (!channel || !channel.isTextBased() || !channel.send) throw new Error("MODERATION_LOG_CHANNEL_ID is inaccessible or not a text channel.");
+  if (!channel || !channel.isTextBased() || !channel.send) throw new Error((isTimeout ? "TIMEOUT_LOG_CHANNEL_ID" : "BAN_LOG_CHANNEL_ID") + " is inaccessible or not a text channel.");
   await channel.send({ embeds: [embed], allowedMentions: { parse: [] } });
 }
 
