@@ -39,6 +39,7 @@ const MODERATION_LOG_CHANNEL_ID = process.env.MODERATION_LOG_CHANNEL_ID || "";
 // Separate destinations for each moderation action; legacy channel remains a fallback.
 const BAN_LOG_CHANNEL_ID = process.env.BAN_LOG_CHANNEL_ID || MODERATION_LOG_CHANNEL_ID;
 const TIMEOUT_LOG_CHANNEL_ID = process.env.TIMEOUT_LOG_CHANNEL_ID || MODERATION_LOG_CHANNEL_ID;
+const REQUIRED_COMMAND_ROLE_ID = "1529144144096919623";
 const KICK_WEBHOOK_PATH = process.env.KICK_WEBHOOK_PATH || "/kick/webhook";
 // Check Kick live status every 5 seconds by default.
 // Keep a 5-second floor to avoid excessive API polling.
@@ -859,6 +860,52 @@ async function buildTotalActionEmbed() {
     .setTimestamp();
 }
 
+async function getRegisteredKickUsers() {
+  const all = await db.all();
+  const records = all.filter(item => item.id.startsWith("kickModeratorUsernameByDiscord_"));
+  const users = await Promise.all(records.map(async item => {
+    const discordId = item.id.slice("kickModeratorUsernameByDiscord_".length);
+    const username = String(item.value || "");
+    const displayUsername = await db.get("kickModeratorDisplayUsername_" + discordId).catch(() => null);
+    return { discordId, username: displayUsername || username };
+  }));
+  return users.sort((a, b) => String(a.username).localeCompare(String(b.username), "en", { sensitivity: "base" }));
+}
+
+function buildRegisteredUsersEmbed(users, page = 0) {
+  const pageSize = 10;
+  const pageCount = Math.max(1, Math.ceil(users.length / pageSize));
+  const safePage = Math.min(Math.max(0, page), pageCount - 1);
+  const current = users.slice(safePage * pageSize, (safePage + 1) * pageSize);
+  const description = current.length
+    ? current.map((user, index) => (safePage * pageSize + index + 1) + ". <@" + user.discordId + "> — **" + safeLogText(user.username, 40) + "**").join("\n")
+    : "مفيش أي حسابات Kick متسجلة ومربوطة بحسابات Discord لسه.";
+  return new EmbedBuilder()
+    .setColor(0x2ecc71)
+    .setTitle("👥 Registered Kick Users")
+    .setDescription(description)
+    .setFooter({ text: "Total linked accounts: " + users.length + " • Page " + (safePage + 1) + " / " + pageCount })
+    .setTimestamp();
+}
+
+function buildRegisteredUsersButtons(page, count) {
+  const pageCount = Math.max(1, Math.ceil(count / 10));
+  return new ActionRowBuilder().addComponents(
+    new ButtonBuilder()
+      .setCustomId("registered_users_prev:" + page)
+      .setLabel("Previous")
+      .setEmoji("◀️")
+      .setStyle(ButtonStyle.Secondary)
+      .setDisabled(page <= 0),
+    new ButtonBuilder()
+      .setCustomId("registered_users_next:" + page)
+      .setLabel("Next")
+      .setEmoji("▶️")
+      .setStyle(ButtonStyle.Secondary)
+      .setDisabled(page >= pageCount - 1)
+  );
+}
+
 async function refreshTotalActionMessages() {
   const records = (await db.all()).filter(item => item.id.startsWith("totalActionMessage_"));
   if (!records.length) return;
@@ -1013,6 +1060,36 @@ function responseEmbed(title, description, color) {
 }
 
 client.on(Events.InteractionCreate, async interaction => {
+  // All slash commands are restricted to the configured staff role.
+  if (interaction.isChatInputCommand()) {
+    const hasCommandRole = interaction.inGuild() &&
+      Boolean(interaction.member?.roles?.cache?.has(REQUIRED_COMMAND_ROLE_ID));
+    if (!hasCommandRole) {
+      await interaction.reply({
+        content: "❌ مش معاك الرتبة المطلوبة لاستخدام أوامر البوت.",
+        ephemeral: true
+      }).catch(() => {});
+      return;
+    }
+  }
+
+  if (interaction.isChatInputCommand() && interaction.commandName === "users") {
+    try {
+      await interaction.deferReply({ ephemeral: true });
+      const users = await getRegisteredKickUsers();
+      await interaction.editReply({
+        embeds: [buildRegisteredUsersEmbed(users, 0)],
+        components: [buildRegisteredUsersButtons(0, users.length)],
+        allowedMentions: { parse: [] }
+      });
+    } catch (error) {
+      console.error("Registered users command failed:", error);
+      const reply = { content: "❌ مقدرتش أجيب قائمة الحسابات المسجلة.", ephemeral: true };
+      if (interaction.deferred || interaction.replied) await interaction.followUp(reply).catch(() => {});
+      else await interaction.reply(reply).catch(() => {});
+    }
+    return;
+  }
   if (interaction.isChatInputCommand() && interaction.commandName === "register") {
     try { await createRegistrationPanel(interaction); }
     catch (error) { console.error("Registration panel failed:", error); await interaction.reply({ content: "❌ مقدرتش أنشئ رسالة التسجيل.", ephemeral: true }).catch(() => {}); }
@@ -1083,6 +1160,29 @@ client.on(Events.InteractionCreate, async interaction => {
     }catch(error){
       console.error("Leaderboard command failed:",error);
       await interaction.editReply("حصل خطأ أثناء تحميل الـ Leaderboard.");
+    }
+    return;
+  }
+  if (interaction.isButton() && (interaction.customId.startsWith("registered_users_prev:") || interaction.customId.startsWith("registered_users_next:"))) {
+    if (!interaction.inGuild() || !interaction.member?.roles?.cache?.has(REQUIRED_COMMAND_ROLE_ID)) {
+      await interaction.reply({ content: "❌ مش معاك الرتبة المطلوبة لاستخدام أوامر البوت.", ephemeral: true }).catch(() => {});
+      return;
+    }
+    const [action, pageText] = interaction.customId.split(":");
+    const currentPage = Number(pageText) || 0;
+    const requestedPage = Math.max(0, currentPage + (action === "registered_users_next" ? 1 : -1));
+    try {
+      const users = await getRegisteredKickUsers();
+      const pageCount = Math.max(1, Math.ceil(users.length / 10));
+      const page = Math.min(requestedPage, pageCount - 1);
+      await interaction.update({
+        embeds: [buildRegisteredUsersEmbed(users, page)],
+        components: [buildRegisteredUsersButtons(page, users.length)],
+        allowedMentions: { parse: [] }
+      });
+    } catch (error) {
+      console.error("Registered users pagination failed:", error);
+      await interaction.reply({ content: "❌ مقدرتش أحدث قائمة الحسابات.", ephemeral: true }).catch(() => {});
     }
     return;
   }
@@ -1315,6 +1415,7 @@ client.on(Events.InteractionCreate, async interaction => {
 async function registerLeaderboardCommand(){
   const commands = [
     new SlashCommandBuilder().setName("leaderboard").setDescription("View staff attendance hours and rankings"),
+    new SlashCommandBuilder().setName("users").setDescription("List all Discord users linked to Kick accounts"),
     new SlashCommandBuilder().setName("total").setDescription("Total moderation statistics").addSubcommand(sub => sub.setName("action").setDescription("Show total bans and timeouts for all Kick moderators")),
     new SlashCommandBuilder().setName("register").setDescription("Post the Kick moderator registration panel"),
     new SlashCommandBuilder().setName("modstats").setDescription("View a member's moderation statistics").addUserOption(o => o.setName("member").setDescription("Member to inspect").setRequired(true)),
