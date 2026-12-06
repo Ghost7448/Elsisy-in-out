@@ -181,8 +181,13 @@ async function getAttendanceLists() {
 }
 
 function formatDuration(ms) {
-  const m=Math.max(0,Math.floor(Number(ms||0)/60000)), d=Math.floor(m/1440), h=Math.floor((m%1440)/60), r=m%60;
-  return d ? d+"d "+h+"h "+r+"m" : h ? h+"h "+r+"m" : r+"m";
+  const totalSeconds=Math.max(0,Math.floor(Number(ms||0)/1000));
+  const d=Math.floor(totalSeconds/86400);
+  const h=Math.floor((totalSeconds%86400)/3600);
+  const m=Math.floor((totalSeconds%3600)/60);
+  const s=totalSeconds%60;
+  const clock=[h,m,s].map(value=>String(value).padStart(2,"0")).join(":");
+  return d ? d+"d "+clock : clock;
 }
 async function getLeaderboardEntries() {
   const all=await db.all(), totals=new Map(), statuses=new Map(), starts=new Map(), breaks=new Map();
@@ -203,7 +208,7 @@ async function getLeaderboardEntries() {
 function buildLeaderboardEmbed(entries,page){
   const size=10,pages=Math.max(1,Math.ceil(entries.length/size)),p=Math.min(Math.max(0,page),pages-1),slice=entries.slice(p*size,(p+1)*size);
   const desc=slice.length?slice.map((e,i)=>{const rank=p*size+i+1,medal=rank===1?"🥇":rank===2?"🥈":rank===3?"🥉":"**"+rank+".**";return medal+" <@"+e.userId+"> — **"+formatDuration(e.milliseconds)+"**";}).join("\n"):"لسه مفيش ساعات حضور مسجلة.";
-  return new EmbedBuilder().setColor(0x8b0000).setTitle("🏆 Staff Attendance Leaderboard").setDescription(desc).setFooter({text:"Page "+(p+1)+" / "+pages+" • Updates every minute"}).setTimestamp();
+  return new EmbedBuilder().setColor(0x8b0000).setTitle("🏆 Staff Attendance Leaderboard").setDescription(desc).setFooter({text:"Page "+(p+1)+" / "+pages+" • LIVE • Updates every 10 seconds"}).setTimestamp();
 }
 function buildLeaderboardButtons(page,count){const pages=Math.max(1,Math.ceil(count/10));return new ActionRowBuilder().addComponents(
   new ButtonBuilder().setCustomId("leaderboard_prev:"+page).setLabel("Previous").setEmoji("◀️").setStyle(ButtonStyle.Secondary).setDisabled(page<=0),
@@ -804,16 +809,16 @@ client.once(Events.ClientReady, async readyClient => {
     if(!statusMessage){try{await createOrUpdatePanel();}catch(error){console.error("Attendance panel retry failed:",error.message);}}
   },KICK_API_POLL_MS);
 
-  // Refresh tracked leaderboard messages every minute without deleting/recreating them.
+  // Refresh tracked leaderboard messages every 10 seconds; durations include seconds for visible live changes.
   setInterval(async()=>{
     try{
       await refreshLeaderboardMessages();
     }catch(error){
       console.error("Leaderboard auto-refresh cycle failed; will retry in 60 seconds:",error);
     }
-  },60000);
+  },10000);
 
-  console.log("Leaderboard auto-refresh enabled: every 60 seconds.");
+  console.log("Leaderboard LIVE auto-refresh enabled: every 10 seconds.");
   console.log("Attendance system startup completed.");
 });
 
