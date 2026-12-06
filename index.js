@@ -880,7 +880,7 @@ async function createRegistrationPanel(interaction) {
   const embed = new EmbedBuilder()
     .setColor(0x8b0000)
     .setTitle("📝 تسجيل مود Kick")
-    .setDescription("اكتب يوزر Kick بتاعك زي ما هو بالظبط عشان نربطه بحساب Discord بتاعك.\\nلو غيرت يوزرك بعد كده استخدم زر تغيير اليوزر.\\nالتسجيل مرة واحدة فقط لكل حساب Discord.")
+    .setDescription("اكتب يوزر Kick بتاعك زي ما هو بالظبط عشان نربطه بحساب Discord بتاعك.\nلو غيرت يوزرك بعد كده استخدم زر تغيير اليوزر.\nالتسجيل مرة واحدة فقط لكل حساب Discord.")
     .setFooter({ text: "Kick Moderator Registration" });
   const row = new ActionRowBuilder().addComponents(
     new ButtonBuilder()
