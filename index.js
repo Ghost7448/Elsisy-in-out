@@ -36,6 +36,9 @@ const KICK_USERNAME = (
 const KICK_CLIENT_ID = process.env.KICK_CLIENT_ID;
 const KICK_CLIENT_SECRET = process.env.KICK_CLIENT_SECRET;
 const MODERATION_LOG_CHANNEL_ID = process.env.MODERATION_LOG_CHANNEL_ID || "";
+// Separate destinations for each moderation action; legacy channel remains a fallback.
+const BAN_LOG_CHANNEL_ID = process.env.BAN_LOG_CHANNEL_ID || MODERATION_LOG_CHANNEL_ID;
+const TIMEOUT_LOG_CHANNEL_ID = process.env.TIMEOUT_LOG_CHANNEL_ID || MODERATION_LOG_CHANNEL_ID;
 const KICK_WEBHOOK_PATH = process.env.KICK_WEBHOOK_PATH || "/kick/webhook";
 // Check Kick live status every 5 seconds by default.
 // Keep a 5-second floor to avoid excessive API polling.
@@ -266,7 +269,8 @@ function formatModerationDuration(start, end) {
 }
 
 async function sendModerationActionLog(payload, eventMessageId) {
-  if (!MODERATION_LOG_CHANNEL_ID) { console.warn("Moderation log skipped: MODERATION_LOG_CHANNEL_ID is not configured."); return; }
+  const logChannelId = isTimeout ? TIMEOUT_LOG_CHANNEL_ID : BAN_LOG_CHANNEL_ID;
+  if (!logChannelId) { console.warn((isTimeout ? "Timeout" : "Ban") + " log skipped: configure " + (isTimeout ? "TIMEOUT_LOG_CHANNEL_ID" : "BAN_LOG_CHANNEL_ID") + "."); return; }
   const moderator = payload.moderator || {}, target = payload.banned_user || {}, metadata = payload.metadata || {};
   const userId = target.user_id ? String(target.user_id) : "";
   const createdAt = metadata.created_at || new Date().toISOString();
@@ -313,7 +317,7 @@ async function sendModerationActionLog(payload, eventMessageId) {
       { name: "المدة", value: isTimeout ? formatModerationDuration(createdAt, expiresAt) : "دائم", inline: true },
       { name: "Member Log • آخر 5 رسائل", value: memberLog, inline: false }
     ).setFooter({ text: "Kick Moderation • " + String(eventMessageId || "").slice(0, 24) }).setTimestamp(new Date(createdAt));
-  const channel = await client.channels.fetch(MODERATION_LOG_CHANNEL_ID);
+  const channel = await client.channels.fetch(logChannelId);
   if (!channel || !channel.isTextBased() || !channel.send) throw new Error("MODERATION_LOG_CHANNEL_ID is inaccessible or not a text channel.");
   await channel.send({ embeds: [embed], allowedMentions: { parse: [] } });
 }
@@ -901,7 +905,7 @@ async function submitKickModeratorRegistration(interaction) {
   const usernameRaw = interaction.fields.getTextInputValue("kick_username");
   const displayUsername = cleanKickUsername(usernameRaw);
   const username = normalizeKickUsername(usernameRaw);
-  if (!/^[a-zA-Z0-9_]{1,25}$/.test(displayUsername)) {
+  if (!/^[a-zA-Z0-9_-]{1,25}$/.test(displayUsername)) {
     await interaction.reply({ content: "❌ اكتب يوزر Kick صحيح من غير رابط أو مسافات.", ephemeral: true });
     return;
   }
@@ -951,7 +955,7 @@ async function submitKickModeratorUsernameChange(interaction) {
   const usernameRaw = interaction.fields.getTextInputValue("kick_username");
   const displayUsername = cleanKickUsername(usernameRaw);
   const username = normalizeKickUsername(usernameRaw);
-  if (!/^[a-zA-Z0-9_]{1,25}$/.test(displayUsername)) {
+  if (!/^[a-zA-Z0-9_-]{1,25}$/.test(displayUsername)) {
     await interaction.reply({ content: "❌ اكتب يوزر Kick صحيح من غير رابط أو مسافات.", ephemeral: true });
     return;
   }
