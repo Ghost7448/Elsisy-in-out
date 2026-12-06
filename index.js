@@ -711,13 +711,13 @@ async function refreshLeaderboardMessages() {
       const message = await channel.messages.fetch(id);
       const embed = await buildLeaderboardEmbed(entries, page);
 
-      if (!isLeaderboardContentUnchanged(message.embeds?.[0], embed)) {
-        await message.edit({
-          embeds: [embed],
-          components: [],
-          allowedMentions: { parse: [] }
-        });
-      }
+      // Always edit the canonical message on each refresh cycle. This also
+      // refreshes the embed timestamp and makes the LIVE timer visibly advance.
+      await message.edit({
+        embeds: [embed],
+        components: message.components || [],
+        allowedMentions: { parse: [] }
+      });
       await saveLeaderboardTracking(message, page);
     } catch (error) {
       if (Number(error.code) === 10008) {
@@ -1676,14 +1676,14 @@ client.once(Events.ClientReady, async readyClient => {
     if(!statusMessage){try{await createOrUpdatePanel();}catch(error){console.error("Attendance panel retry failed:",error.message);}}
   },KICK_API_POLL_MS);
 
-  // Refresh tracked leaderboard messages every 10 seconds; durations include seconds for visible live changes.
+  // Refresh the leaderboard every 5 seconds so active work durations stay LIVE.
   setInterval(async()=>{
     try{
       await refreshLeaderboardMessages();
     }catch(error){
-      console.error("Leaderboard auto-refresh cycle failed; will retry in 10 seconds:",error);
+      console.error("Leaderboard auto-refresh cycle failed; will retry in 5 seconds:",error);
     }
-  },10000);
+  },5000);
 
   setInterval(async () => {
     try { await refreshTotalActionMessages(); }
