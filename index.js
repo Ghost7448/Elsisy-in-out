@@ -639,19 +639,19 @@ async function buildLeaderboardEmbed(entries){
     description+=addition;totalChars+=addition.length;shown++;
   }
   embed.setDescription(description||"لسه مفيش ساعات حضور مسجلة.");
-  let chunk=[],chunkLength=0,fieldNumber=1;
-  for(let i=shown;i<rows.length && embed.data.fields.length<20;i++){
+  let chunk=[],chunkLength=0,fieldNumber=shown+1,fieldCount=0;
+  for(let i=shown;i<rows.length && fieldCount<20;i++){
     const row=rows[i],addition=(chunk.length?"\n":"")+row;
     if(chunkLength+addition.length>950 || totalChars+addition.length+35>5700){
       if(!chunk.length)break;
       const value=chunk.join("\n");
       embed.addFields({name:"باقي الترتيب "+fieldNumber,value});
-      totalChars+=value.length+35;fieldNumber+=chunk.length;chunk=[];chunkLength=0;
+      fieldCount++;totalChars+=value.length+35;fieldNumber+=chunk.length;chunk=[];chunkLength=0;
     }
     if(totalChars+addition.length+35>5700)break;
     chunk.push(row);chunkLength+=addition.length;shown++;
   }
-  if(chunk.length && embed.data.fields.length<20){
+  if(chunk.length && fieldCount<20){
     const value=chunk.join("\n");
     embed.addFields({name:"باقي الترتيب "+fieldNumber,value});
   }
