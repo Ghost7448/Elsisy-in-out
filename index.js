@@ -429,8 +429,8 @@ async function ensureStreamSession(stream) {
     startedAt,
     title: String(stream.title || "Kick Stream"),
     expected,
-    peakViewers: Number(stream.viewer_count) || 0,
-    lastViewers: Number(stream.viewer_count) || 0,
+    peakViewers: stream.viewer_count == null ? 0 : Number(stream.viewer_count),
+    lastViewers: stream.viewer_count == null ? null : Number(stream.viewer_count),
     banCount: 0,
     timeoutCount: 0,
     createdAt: new Date().toISOString()
@@ -458,7 +458,7 @@ function buildStreamReportEmbed(session, results, endedAt) {
   const formatRows = (items, absentList = false) => {
     if (!items.length) return "لا يوجد";
     return items.slice(0, 18).map(item => {
-      if (absentList) return "<@" + item.discordId + "> — غياب رقم **" + item.absenceCount + "** (إجمالي الغياب: " + item.absenceCount + ")";
+      if (absentList) return "<@" + item.discordId + "> — دي المرة رقم **" + item.absenceCount + "** للغياب (إجمالي مرات الغياب: " + item.absenceCount + ")";
       return "<@" + item.discordId + "> — **" + formatWorkDuration(item.workedMs) + "** (حضر " + item.attendanceCount + " ستريم)";
     }).join("\n") + (items.length > 18 ? "\n... و " + (items.length - 18) + " آخرين" : "");
   };
@@ -472,7 +472,7 @@ function buildStreamReportEmbed(session, results, endedAt) {
       { name: "🔴 محضروش (" + absent.length + ")", value: formatRows(absent, true), inline: false },
       { name: "🔨 Bans أثناء الستريم", value: String(Number(session.banCount) || 0), inline: true },
       { name: "⏱️ Timeouts أثناء الستريم", value: String(Number(session.timeoutCount) || 0), inline: true },
-      { name: "👀 المشاهدون عند الإغلاق", value: Number.isFinite(Number(session.lastViewers)) ? String(session.lastViewers) : "غير متاح", inline: true },
+      { name: "👀 المشاهدون عند الإغلاق (آخر قراءة قبل الإغلاق)", value: session.lastViewers == null ? "غير متاح" : String(session.lastViewers), inline: true },
       { name: "📈 أعلى عدد مشاهدين مرصود", value: String(Number(session.peakViewers) || 0), inline: true }
     )
     .setFooter({ text: "Elsisy • Stream attendance report" })
