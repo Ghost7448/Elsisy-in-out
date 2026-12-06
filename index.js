@@ -40,6 +40,7 @@ const MODERATION_LOG_CHANNEL_ID = process.env.MODERATION_LOG_CHANNEL_ID || "";
 const BAN_LOG_CHANNEL_ID = process.env.BAN_LOG_CHANNEL_ID || MODERATION_LOG_CHANNEL_ID;
 const TIMEOUT_LOG_CHANNEL_ID = process.env.TIMEOUT_LOG_CHANNEL_ID || MODERATION_LOG_CHANNEL_ID;
 const STREAM_REPORT_CHANNEL_ID = process.env.STREAM_REPORT_CHANNEL_ID || "";
+const VACATION_ROLE_ID = "1540678957580689408";
 const REQUIRED_COMMAND_ROLE_ID = "1529144144096919623";
 const KICK_WEBHOOK_PATH = process.env.KICK_WEBHOOK_PATH || "/kick/webhook";
 // Check Kick live status every 5 seconds by default.
@@ -467,9 +468,26 @@ async function updateStreamViewerSnapshot(stream) {
   }
 }
 
+async function getVacationMemberIds(discordIds) {
+  const guilds = [...client.guilds.cache.values()].filter(guild => guild.roles.cache.has(VACATION_ROLE_ID));
+  if (!guilds.length) {
+    console.warn("Vacation role was not found in any connected Discord server:", VACATION_ROLE_ID);
+    return new Set();
+  }
+  const checks = await Promise.all(discordIds.map(async discordId => {
+    for (const guild of guilds) {
+      const member = await guild.members.fetch(discordId).catch(() => null);
+      if (member?.roles.cache.has(VACATION_ROLE_ID)) return discordId;
+    }
+    return null;
+  }));
+  return new Set(checks.filter(Boolean));
+}
+
 async function buildStreamReportEmbed(session, results, endedAt) {
-  const attended = results.filter(item => item.workedMs > 0);
-  const absent = results.filter(item => item.workedMs <= 0);
+  const vacation = results.filter(item => item.isVacation);
+  const attended = results.filter(item => !item.isVacation && item.workedMs > 0);
+  const absent = results.filter(item => !item.isVacation && item.workedMs <= 0);
   const formatRows = async (items, absentList = false) => {
     if (!items.length) return "لا يوجد";
     const rows = await Promise.all(items.slice(0, 18).map(async item => {
@@ -490,6 +508,7 @@ async function buildStreamReportEmbed(session, results, endedAt) {
     .addFields(
       { name: "⏱️ مدة الستريم", value: "**" + formatWorkDuration(duration) + "**", inline: false },
       { name: "🟢 حضروا (" + attended.length + ")", value: await formatRows(attended), inline: false },
+      { name: "🌴 الإجازة (" + vacation.length + ")", value: await formatRows(vacation), inline: false },
       { name: "🔴 محضروش (" + absent.length + ")", value: await formatRows(absent, true), inline: false },
       { name: "🔨 Bans أثناء الستريم", value: String(Number(session.banCount) || 0), inline: true },
       { name: "⏱️ Timeouts أثناء الستريم", value: String(Number(session.timeoutCount) || 0), inline: true },
@@ -518,7 +537,13 @@ async function finishStreamSession(endedAt = new Date().toISOString()) {
     // Close any active shifts first so the final per-stream durations are persisted.
     await clockOutEveryone();
     const results = [];
-    for (const person of session.expected || []) {
+    const expectedPeople = session.expected || [];
+    const vacationIds = await getVacationMemberIds(expectedPeople.map(person => person.discordId));
+    for (const person of expectedPeople) {
+      if (vacationIds.has(person.discordId)) {
+        results.push({ discordId: person.discordId, workedMs: 0, isVacation: true });
+        continue;
+      }
       const totalMs = await getMemberWorkMs(person.discordId);
       const workedMs = Math.max(0, totalMs - (Number(person.baselineMs) || 0));
       if (workedMs > 0) {
@@ -1704,4 +1729,3 @@ client.once(Events.ClientReady, async readyClient => {
 // ================= LOGIN =================
 
 client.login(DISCORD_TOKEN);
-
