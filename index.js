@@ -632,19 +632,32 @@ async function buildLeaderboardEmbed(entries){
     return medal+" "+memberLabel+" — **"+formatDuration(e.milliseconds)+"**";
   }));
   const embed=new EmbedBuilder().setColor(0x8b0000).setTitle("🏆 Staff Attendance Leaderboard");
-  const descriptionRows=[];const extraRows=[];let used=0;
-  for(const row of rows){const addition=(descriptionRows.length?"\n":"")+row;if(used+addition.length<=3900){descriptionRows.push(row);used+=addition.length;}else extraRows.push(row);}
-  embed.setDescription(descriptionRows.length?descriptionRows.join("\n"):"لسه مفيش ساعات حضور مسجلة.");
-  let remaining=5600-used-embed.data.title.length;let chunk=[];let chunkLength=0;let fieldIndex=descriptionRows.length+1;
-  for(const row of extraRows){const addition=(chunk.length?"\n":"")+row;if(chunkLength+addition.length>950||remaining<addition.length+30){if(chunk.length&&remaining>30){const value=chunk.join("\n");embed.addFields({name:"باقي الترتيب "+fieldIndex,value});remaining-=value.length+30;fieldIndex+=chunk.length;chunk=[];chunkLength=0;}else break;}if(remaining<=addition.length+30)break;chunk.push(row);chunkLength+=addition.length;}
-  if(chunk.length&&remaining>30)embed.addFields({name:"باقي الترتيب "+fieldIndex,value:chunk.join("\n")});
-  const shown=descriptionRows.length+extraRows.length;
-  embed.setFooter({text:entries.length>shown?"تم عرض "+shown+" من "+entries.length+" عضو • حدود Discord للـ Embed":"إجمالي الأعضاء: "+entries.length+" • LIVE"});
+  let description="",shown=0,totalChars=embed.data.title.length;
+  for(const row of rows){
+    const addition=(description?"\n":"")+row;
+    if(totalChars+addition.length>3900)break;
+    description+=addition;totalChars+=addition.length;shown++;
+  }
+  embed.setDescription(description||"لسه مفيش ساعات حضور مسجلة.");
+  let chunk=[],chunkLength=0,fieldNumber=1;
+  for(let i=shown;i<rows.length && embed.data.fields.length<20;i++){
+    const row=rows[i],addition=(chunk.length?"\n":"")+row;
+    if(chunkLength+addition.length>950 || totalChars+addition.length+35>5700){
+      if(!chunk.length)break;
+      const value=chunk.join("\n");
+      embed.addFields({name:"باقي الترتيب "+fieldNumber,value});
+      totalChars+=value.length+35;fieldNumber+=chunk.length;chunk=[];chunkLength=0;
+    }
+    if(totalChars+addition.length+35>5700)break;
+    chunk.push(row);chunkLength+=addition.length;shown++;
+  }
+  if(chunk.length && embed.data.fields.length<20){
+    const value=chunk.join("\n");
+    embed.addFields({name:"باقي الترتيب "+fieldNumber,value});
+  }
+  embed.setFooter({text:shown<entries.length?"تم عرض "+shown+" من "+entries.length+" عضو • الحد الأقصى لحجم Embed":"إجمالي الأعضاء: "+entries.length+" • LIVE"});
   return embed.setTimestamp();
 }
-function buildLeaderboardButtons(page,count){const pages=Math.max(1,Math.ceil(count/10));return new ActionRowBuilder().addComponents(
-  new ButtonBuilder().setCustomId("leaderboard_prev:"+page).setLabel("Previous").setEmoji("◀️").setStyle(ButtonStyle.Secondary).setDisabled(page<=0),
-  new ButtonBuilder().setCustomId("leaderboard_next:"+page).setLabel("Next").setEmoji("▶️").setStyle(ButtonStyle.Secondary).setDisabled(page>=pages-1));}
 
 // Compare only the visible leaderboard content. Discord embed timestamps are deliberately
 // excluded so Refresh never changes the message date/time unless a displayed value changed.
