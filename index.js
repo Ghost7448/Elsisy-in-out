@@ -485,8 +485,8 @@ async function getVacationMemberIds(discordIds) {
 }
 
 async function buildStreamReportEmbed(session, results, endedAt) {
-  const vacation = results.filter(item => item.isVacation);
-  const attended = results.filter(item => !item.isVacation && item.workedMs > 0);
+  const vacation = results.filter(item => item.isVacation && item.workedMs <= 0);
+  const attended = results.filter(item => item.workedMs > 0);
   const absent = results.filter(item => !item.isVacation && item.workedMs <= 0);
   const formatRows = async (items, absentList = false) => {
     if (!items.length) return "لا يوجد";
@@ -496,7 +496,7 @@ async function buildStreamReportEmbed(session, results, endedAt) {
       const attendance = item.attendance || {};
       const entered = attendance.firstClockInAt ? " • دخل <t:" + Math.floor(attendance.firstClockInAt / 1000) + ":t>" : "";
       const exited = attendance.lastClockOutAt ? " • خرج <t:" + Math.floor(attendance.lastClockOutAt / 1000) + ":t>" : "";
-      return member + " — **" + formatWorkDuration(item.workedMs) + "** (حضر " + item.attendanceCount + " ستريم)" + entered + exited;
+      return member + (item.isVacation ? " 🌴 **إجازة**" : "") + " — **" + formatWorkDuration(item.workedMs) + "** (حضر " + item.attendanceCount + " ستريم)" + entered + exited;
     }));
     return rows.join("\n") + (items.length > 18 ? "\n... و " + (items.length - 18) + " آخرين" : "");
   };
@@ -540,22 +540,19 @@ async function finishStreamSession(endedAt = new Date().toISOString()) {
     const expectedPeople = session.expected || [];
     const vacationIds = await getVacationMemberIds(expectedPeople.map(person => person.discordId));
     for (const person of expectedPeople) {
-      if (vacationIds.has(person.discordId)) {
-        results.push({ discordId: person.discordId, workedMs: 0, isVacation: true });
-        continue;
-      }
+      const isVacation = vacationIds.has(person.discordId);
       const totalMs = await getMemberWorkMs(person.discordId);
       const workedMs = Math.max(0, totalMs - (Number(person.baselineMs) || 0));
       if (workedMs > 0) {
         const countKey = "streamAttendanceCount_" + person.discordId;
         const count = (Number(await db.get(countKey).catch(() => 0)) || 0) + 1;
         await db.set(countKey, count);
-        results.push({ discordId: person.discordId, workedMs, attendanceCount: count, attendance: session.attendance?.[person.discordId] || {} });
+        results.push({ discordId: person.discordId, workedMs, attendanceCount: count, attendance: session.attendance?.[person.discordId] || {}, isVacation });
       } else {
         const countKey = "streamAbsenceCount_" + person.discordId;
         const count = (Number(await db.get(countKey).catch(() => 0)) || 0) + 1;
         await db.set(countKey, count);
-        results.push({ discordId: person.discordId, workedMs: 0, absenceCount: count });
+        results.push({ discordId: person.discordId, workedMs: 0, absenceCount: count, isVacation: false });
       }
     }
 
