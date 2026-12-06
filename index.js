@@ -757,8 +757,9 @@ async function restoreLeaderboardMessages() {
     if (!candidates.some(candidate => candidate.messageId === item.messageId)) candidates.push(item);
   }
 
-  // Prefer the canonical message saved by the latest /leaderboard command.
-  for (const item of candidates) {
+  // Only restore leaderboard messages from the configured destination channel.
+  // Old records from previous test channels must never become the active board.
+  for (const item of candidates.filter(candidate => String(candidate.channelId) === LEADERBOARD_CHANNEL_ID)) {
     let channel = null;
     try {
       channel = await client.channels.fetch(item.channelId);
