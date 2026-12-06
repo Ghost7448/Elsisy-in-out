@@ -1134,19 +1134,31 @@ async function getRegisteredKickUsers() {
   return users.sort((a, b) => String(a.username).localeCompare(String(b.username), "en", { sensitivity: "base" }));
 }
 
-function buildRegisteredUsersEmbed(users, page = 0) {
-  const pageSize = 10;
-  const pageCount = Math.max(1, Math.ceil(users.length / pageSize));
-  const safePage = Math.min(Math.max(0, page), pageCount - 1);
-  const current = users.slice(safePage * pageSize, (safePage + 1) * pageSize);
-  const description = current.length
-    ? current.map((user, index) => (safePage * pageSize + index + 1) + ". <@" + user.discordId + "> — **" + safeLogText(user.username, 40) + "**").join("\n")
-    : "مفيش أي حسابات Kick متسجلة ومربوطة بحسابات Discord لسه.";
+function buildRegisteredUsersEmbed(users) {
+  const lines = users.map((user, index) =>
+    (index + 1) + ". <@" + user.discordId + "> — **" + safeLogText(user.username, 40) + "**"
+  );
+  const maxDescriptionLength = 4000;
+  let description = lines.join("\n");
+  if (!description) {
+    description = "مفيش أي حسابات Kick متسجلة ومربوطة بحسابات Discord لسه.";
+  } else if (description.length > maxDescriptionLength) {
+    let visible = [];
+    let used = 0;
+    for (const line of lines) {
+      const nextLength = used + (visible.length ? 1 : 0) + line.length;
+      if (nextLength > maxDescriptionLength - 100) break;
+      visible.push(line);
+      used = nextLength;
+    }
+    const remaining = users.length - visible.length;
+    description = visible.join("\n") + "\n\n... وفيه " + remaining + " حساب إضافي.";
+  }
   return new EmbedBuilder()
     .setColor(0x2ecc71)
     .setTitle("👥 Registered Kick Users")
     .setDescription(description)
-    .setFooter({ text: "Total linked accounts: " + users.length + " • Page " + (safePage + 1) + " / " + pageCount })
+    .setFooter({ text: "Total linked accounts: " + users.length })
     .setTimestamp();
 }
 
@@ -1344,7 +1356,6 @@ client.on(Events.InteractionCreate, async interaction => {
       const users = await getRegisteredKickUsers();
       await interaction.editReply({
         embeds: [buildRegisteredUsersEmbed(users, 0)],
-        components: [buildRegisteredUsersButtons(0, users.length)],
         allowedMentions: { parse: [] }
       });
     } catch (error) {
@@ -1428,33 +1439,6 @@ client.on(Events.InteractionCreate, async interaction => {
       const reply = { content: "❌ حصل خطأ أثناء تنفيذ الأمر.", ephemeral: true };
       if (interaction.deferred || interaction.replied) await interaction.followUp(reply).catch(() => {});
       else await interaction.reply(reply).catch(() => {});
-    }
-    return;
-  }
-  if (interaction.isButton() && (interaction.customId.startsWith("registered_users_prev:") || interaction.customId.startsWith("registered_users_next:"))) {
-    const roles = interaction.member?.roles;
-    const hasCommandRole = interaction.inGuild() && (
-      Boolean(roles?.cache?.has?.(REQUIRED_COMMAND_ROLE_ID)) ||
-      (Array.isArray(roles) && roles.includes(REQUIRED_COMMAND_ROLE_ID))
-    );
-    if (!hasCommandRole) {
-      await interaction.reply({ content: "❌ مش معاك الرتبة المطلوبة لاستخدام أوامر البوت.", ephemeral: true }).catch(() => {});
-      return;
-    }
-    const [action, pageText] = interaction.customId.split(":");
-    const currentPage = Number(pageText) || 0;
-    const requestedPage = Math.max(0, currentPage + (action === "registered_users_next" ? 1 : -1));
-    try {
-      const users = await getRegisteredKickUsers();
-      const pageCount = Math.max(1, Math.ceil(users.length / 10));
-      const page = Math.min(requestedPage, pageCount - 1);
-      await interaction.update({
-        embeds: [buildRegisteredUsersEmbed(users, page)],
-        components: [buildRegisteredUsersButtons(page, users.length)],
-        allowedMentions: { parse: [] }
-      });
-    } catch (error) {
-      console.error("Registered users pagination failed:", error);      await interaction.reply({ content: "❌ مقدرتش أحدث قائمة الحسابات.", ephemeral: true }).catch(() => {});
     }
     return;
   }
