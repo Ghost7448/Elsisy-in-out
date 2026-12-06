@@ -270,13 +270,23 @@ async function sendModerationActionLog(payload, eventMessageId) {
   const expiresAt = metadata.expires_at || null;
   const isTimeout = Boolean(expiresAt);
   const durationMs = isTimeout ? Math.max(0, new Date(expiresAt).getTime() - new Date(createdAt).getTime()) : 0;
-  if (userId) {
-    const key = "moderationStats_" + userId;
+  const type = isTimeout ? "timeout" : "ban";
+  const moderatorId = moderator.user_id || moderator.id || "";
+  const countEventKey = eventMessageId ? "kickModerationCounted_" + eventMessageId : "";
+  const alreadyCounted = countEventKey ? await db.get(countEventKey).catch(() => false) : false;
+  if (moderatorId && !alreadyCounted) {
+    const key = "moderationStats_" + String(moderatorId);
     const stats = await db.get(key).catch(() => null) || { ban: 0, timeout: 0, kick: 0 };
-    const type = isTimeout ? "timeout" : "ban";
     stats[type] = (Number(stats[type]) || 0) + 1;
-    stats.lastAction = { type, moderator: moderator.username || "Unknown", at: createdAt, reason: metadata.reason || "" };
+    stats.lastAction = { type, target: target.username || "Unknown", at: createdAt, reason: metadata.reason || "" };
     await db.set(key, stats);
+    if (countEventKey) await db.set(countEventKey, true);
+  }
+  if (userId) {
+    const receivedKey = "moderationReceivedStats_" + userId;
+    const received = await db.get(receivedKey).catch(() => null) || { ban: 0, timeout: 0 };
+    received[type] = (Number(received[type]) || 0) + 1;
+    await db.set(receivedKey, received);
   }
   const history = userId ? ((await db.get("kickRecentMessages_" + userId).catch(() => [])) || []) : [];
   const memberLog = history.length
