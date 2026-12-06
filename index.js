@@ -630,10 +630,10 @@ async function buildLeaderboardEmbed(entries,page){
   const rows = await Promise.all(slice.map(async (e,i)=>{
     const rank=p*size+i+1,medal=rank===1?"🥇":rank===2?"🥈":rank===3?"🥉":"**"+rank+".**";
     const memberLabel = await formatDiscordMemberLabel(e.userId);
-    return medal+" "+memberLabel+"\\n　└ ⏱️ **"+formatDuration(e.milliseconds)+"**";
+    return medal+" "+memberLabel+"\n　└ ⏱️ **"+formatDuration(e.milliseconds)+"**";
   }));
   // Separate each leaderboard entry with a blank line for clear visual spacing.
-  const desc=rows.length?rows.join("\\n\\n"):"لسه مفيش ساعات حضور مسجلة.";
+  const desc=rows.length?rows.join("\n\n"):"لسه مفيش ساعات حضور مسجلة.";
   return new EmbedBuilder().setColor(0x8b0000).setTitle("🏆 Staff Attendance Leaderboard").setDescription(desc).setFooter({text:"Page "+(p+1)+" / "+pages+" • LIVE • Updates every 10 seconds"}).setTimestamp();
 }
 function buildLeaderboardButtons(page,count){const pages=Math.max(1,Math.ceil(count/10));return new ActionRowBuilder().addComponents(
