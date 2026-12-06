@@ -797,7 +797,8 @@ async function restoreLeaderboardMessages() {
   // No tracked leaderboard survived: publish one canonical message automatically
   // in the configured channel. This is the only automatic creation path.
   const channel = await client.channels.fetch(LEADERBOARD_CHANNEL_ID);
-  if (!channel?.messages?.send || !channel.isTextBased?.()) {
+  // Discord.js TextChannel exposes send() on the channel itself; messages is a MessageManager.
+  if (!channel || typeof channel.isTextBased !== "function" || !channel.isTextBased() || typeof channel.send !== "function") {
     throw new Error("Leaderboard destination is not a sendable text channel: " + LEADERBOARD_CHANNEL_ID);
   }
   const entries = await getLeaderboardEntries();
