@@ -652,91 +652,127 @@ function isLeaderboardContentUnchanged(currentEmbed, nextEmbed) {
     (current.color ?? null) === (next.color ?? null) &&
     JSON.stringify(current.fields || []) === JSON.stringify(next.fields || []);
 }
-const leaderboardMessages=new Map();
-const leaderboardRefreshLocks=new Set();
-async function refreshLeaderboardMessages(){
-  if(!leaderboardMessages.size)return;
+const LEADERBOARD_STATE_KEY = "leaderboardMessage";
+const leaderboardMessages = new Map();
+const leaderboardRefreshLocks = new Set();
+let leaderboardCommandLock = false;
 
-  // Read the latest data first. A failed/empty read must never clear a posted leaderboard.
-  const entries=await getLeaderboardEntries();
-  if(entries.length===0){
-    console.warn("Leaderboard auto-refresh skipped: database returned zero entries; existing messages were preserved.");
+async function saveLeaderboardTracking(message, page = 0) {
+  const state = { messageId: message.id, channelId: message.channelId, page };
+  await db.set(LEADERBOARD_STATE_KEY, state);
+  await db.set("leaderboardMessage_" + message.id, { channelId: message.channelId, page });
+  leaderboardMessages.clear();
+  leaderboardMessages.set(message.id, { message, channelId: message.channelId, page });
+}
+
+async function pruneOldLeaderboardTracking(keepMessageId = null) {
+  const all = await db.all();
+  for (const item of all) {
+    if (!item.id.startsWith("leaderboardMessage_")) continue;
+    const id = item.id.slice("leaderboardMessage_".length);
+    if (id !== keepMessageId) await db.delete(item.id).catch(() => {});
+  }
+}
+
+async function refreshLeaderboardMessages() {
+  if (!leaderboardMessages.size) return;
+  const entries = await getLeaderboardEntries();
+  if (!entries.length) {
+    console.warn("Leaderboard auto-refresh skipped: no attendance data; current message preserved.");
     return;
   }
 
-  for(const [id,item] of leaderboardMessages){
-    if(leaderboardRefreshLocks.has(id)) continue;
+  for (const [id, item] of [...leaderboardMessages]) {
+    if (leaderboardRefreshLocks.has(id)) continue;
     leaderboardRefreshLocks.add(id);
+    try {
+      const pages = Math.max(1, Math.ceil(entries.length / 10));
+      const page = Math.min(Math.max(0, Number(item.page) || 0), pages - 1);
+      const channel = await client.channels.fetch(item.channelId);
+      if (!channel?.messages) throw new Error("Leaderboard channel is unavailable.");
+      const message = await channel.messages.fetch(id);
+      const embed = await buildLeaderboardEmbed(entries, page);
 
-    try{
-      const pages=Math.max(1,Math.ceil(entries.length/10));
-      const page=Math.min(item.page,pages-1);
-      const channel=await client.channels.fetch(item.channelId || item.message.channelId);
-      if(!channel || !channel.messages) throw new Error("Leaderboard channel is unavailable.");
-      const freshMessage=await channel.messages.fetch(id);
-      const nextEmbed=await buildLeaderboardEmbed(entries,page);
-
-      // Keep the existing message and timestamp untouched when visible data is identical.
-      if(isLeaderboardContentUnchanged(freshMessage.embeds?.[0],nextEmbed)){
-        leaderboardMessages.set(id,{message:freshMessage,channelId:channel.id,page});
-        continue;
-      }
-
-      await freshMessage.edit({
-        embeds:[nextEmbed],
-        components:[buildLeaderboardButtons(page,entries.length)]
-      });
-
-      leaderboardMessages.set(id,{message:freshMessage,channelId:channel.id,page});
-      await db.set("leaderboardMessage_"+id,{channelId:channel.id,page});
-      console.log("Leaderboard auto-updated:",id);
-    }catch(error){
-      if(Number(error.code)===10008){
-        // Never create a replacement message. A deleted Discord message cannot be edited;
-        // keep its saved tracking record so the bot never silently switches to a new post.
-        console.warn("Leaderboard message is missing; auto-refresh skipped without sending a replacement:",{messageId:id});
-      }else{
-        console.error("Leaderboard auto-refresh failed; will retry next minute:",{
-          messageId:id,message:error.message,code:error.code,status:error.status
+      if (!isLeaderboardContentUnchanged(message.embeds?.[0], embed)) {
+        await message.edit({
+          embeds: [embed],
+          components: [buildLeaderboardButtons(page, entries.length)],
+          allowedMentions: { parse: [] }
         });
       }
-    }finally{
+      await saveLeaderboardTracking(message, page);
+    } catch (error) {
+      if (Number(error.code) === 10008) {
+        leaderboardMessages.delete(id);
+        await db.delete("leaderboardMessage_" + id).catch(() => {});
+        const state = await db.get(LEADERBOARD_STATE_KEY).catch(() => null);
+        if (state?.messageId === id) await db.delete(LEADERBOARD_STATE_KEY).catch(() => {});
+        console.warn("Tracked leaderboard message was deleted; no replacement was sent:", id);
+      } else if (Number(error.code) === 10003) {
+        leaderboardMessages.delete(id);
+        await db.delete("leaderboardMessage_" + id).catch(() => {});
+        const state = await db.get(LEADERBOARD_STATE_KEY).catch(() => null);
+        if (state?.messageId === id) await db.delete(LEADERBOARD_STATE_KEY).catch(() => {});
+        console.warn("Tracked leaderboard channel was deleted; tracking cleared:", id);
+      } else {
+        console.error("Leaderboard auto-refresh failed; retrying next cycle:", {
+          messageId: id, message: error.message, code: error.code, status: error.status
+        });
+      }
+    } finally {
       leaderboardRefreshLocks.delete(id);
     }
   }
 }
 
-async function restoreLeaderboardMessages(){
-  const saved=await db.all();
-  const records=saved.filter(item=>item.id.startsWith("leaderboardMessage_"));
+async function restoreLeaderboardMessages() {
+  const all = await db.all();
+  const legacy = all
+    .filter(item => item.id.startsWith("leaderboardMessage_"))
+    .map(item => ({
+      messageId: item.id.slice("leaderboardMessage_".length),
+      channelId: item.value?.channelId,
+      page: Number(item.value?.page) || 0,
+      key: item.id
+    }))
+    .filter(item => item.channelId);
 
-  for(const item of records){
-    const messageId=item.id.slice("leaderboardMessage_".length);
-    const channelId=item.value?.channelId;
-    const page=Number(item.value?.page)||0;
-    if(!channelId) continue;
+  const savedState = await db.get(LEADERBOARD_STATE_KEY).catch(() => null);
+  const candidates = [];
+  if (savedState?.messageId && savedState?.channelId) candidates.push({
+    messageId: String(savedState.messageId),
+    channelId: String(savedState.channelId),
+    page: Number(savedState.page) || 0,
+    key: "leaderboardMessage_" + String(savedState.messageId)
+  });
+  for (const item of legacy) {
+    if (!candidates.some(candidate => candidate.messageId === item.messageId)) candidates.push(item);
+  }
 
-    try{
-      const channel=await client.channels.fetch(channelId);
-      if(!channel || !channel.messages) throw new Error("Saved leaderboard channel is unavailable.");
-      const message=await channel.messages.fetch(messageId);
-      leaderboardMessages.set(messageId,{message,channelId,page});
-      console.log("Restored leaderboard auto-refresh tracking:",messageId);
-    }catch(error){
-      if(Number(error.code)===10008){
-        // Remove only the stale database tracking record, never the Discord message.
-        // This prevents the same deleted ID from being retried and logged on every restart.
-        await db.delete(item.id).catch(()=>{});
-        leaderboardMessages.delete(messageId);
-        console.warn("Removed stale leaderboard tracking for a message Discord no longer has:",messageId);
-      }else if(Number(error.code)===10003){
-        await db.delete(item.id).catch(()=>{});
-        console.warn("Removed leaderboard tracking for deleted channel:",messageId);
-      }else{
-        console.error("Could not restore leaderboard tracking:",messageId,error.message);
+  // Prefer the canonical message saved by the latest /leaderboard command.
+  for (const item of candidates) {
+    try {
+      const channel = await client.channels.fetch(item.channelId);
+      if (!channel?.messages) throw new Error("Saved leaderboard channel is unavailable.");
+      const message = await channel.messages.fetch(item.messageId);
+      await saveLeaderboardTracking(message, item.page);
+      await pruneOldLeaderboardTracking(message.id);
+      console.log("Restored the single active leaderboard:", message.id);
+      return;
+    } catch (error) {
+      if (Number(error.code) === 10008 || Number(error.code) === 10003) {
+        await db.delete(item.key).catch(() => {});
+        console.warn("Ignored stale leaderboard record:", item.messageId, "Discord code:", error.code);
+      } else {
+        console.error("Could not restore leaderboard record:", item.messageId, error.message);
       }
     }
   }
+
+  leaderboardMessages.clear();
+  await db.delete(LEADERBOARD_STATE_KEY).catch(() => {});
+  await pruneOldLeaderboardTracking(null);
+  console.log("No existing leaderboard message could be restored. Waiting for /leaderboard; no message was sent.");
 }
 
 async function formatMemberList(userIds) {
@@ -1373,40 +1409,68 @@ client.on(Events.InteractionCreate, async interaction => {
     }
     return;
   }
-  if(interaction.isChatInputCommand()&&interaction.commandName==="leaderboard"){
-    try{
-      const entries=await getLeaderboardEntries();
-      // Keep the interaction response private; publish the actual leaderboard as a separate channel message.
-      if(entries.length===0){
-        await interaction.reply({content:"⚠️ مفيش بيانات حضور متاحة حاليًا. أي Leaderboard موجود بالفعل هيفضل زي ما هو.",ephemeral:true});
+  if (interaction.isChatInputCommand() && interaction.commandName === "leaderboard") {
+    if (leaderboardCommandLock) {
+      await interaction.reply({ content: "⏳ فيه طلب Leaderboard بيتنفذ بالفعل، جرّب بعد لحظة.", ephemeral: true }).catch(() => {});
+      return;
+    }
+    leaderboardCommandLock = true;
+    try {
+      const entries = await getLeaderboardEntries();
+      if (!entries.length) {
+        await interaction.reply({ content: "⚠️ مفيش بيانات حضور متاحة حاليًا. أي Leaderboard موجود بالفعل هيفضل زي ما هو.", ephemeral: true });
         return;
       }
-      await interaction.reply({content:"✅ تم إرسال الـ Leaderboard بنجاح.",ephemeral:true});
       const channel = interaction.channel;
-      if(!channel || !channel.isTextBased() || !channel.send) {
-        await interaction.followUp({content:"❌ مش قادر أبعت الـ Leaderboard في القناة دي.",ephemeral:true}).catch(()=>{});
+      if (!channel?.isTextBased?.() || !channel.messages || !channel.send) {
+        await interaction.reply({ content: "❌ مش قادر أوصل لقناة نصية لإرسال الـ Leaderboard.", ephemeral: true });
         return;
       }
-      const message=await channel.send({embeds:[await buildLeaderboardEmbed(entries,0)],components:[buildLeaderboardButtons(0,entries.length)]});
 
-      // Keep only the newest /leaderboard post in the LIVE refresh registry.
-      // Older Discord messages are not deleted; only their obsolete tracking records are retired.
-      for (const [oldId] of leaderboardMessages) {
-        if (oldId !== message.id) leaderboardMessages.delete(oldId);
-      }
-      const savedLeaderboardRecords = (await db.all()).filter(item => item.id.startsWith("leaderboardMessage_"));
-      for (const record of savedLeaderboardRecords) {
-        const trackedId = record.id.slice("leaderboardMessage_".length);
-        if (trackedId !== message.id) await db.delete(record.id).catch(() => {});
+      let message = null;
+      const tracked = [...leaderboardMessages.entries()][0];
+      if (tracked) {
+        const [trackedId, item] = tracked;
+        try {
+          const trackedChannel = await client.channels.fetch(item.channelId);
+          if (trackedChannel?.id === channel.id && trackedChannel.messages) {
+            message = await trackedChannel.messages.fetch(trackedId);
+          }
+        } catch (error) {
+          if (Number(error.code) !== 10008 && Number(error.code) !== 10003) throw error;
+          console.warn("Existing leaderboard is no longer available; /leaderboard will publish a fresh one because it was explicitly requested.", trackedId);
+        }
       }
 
-      leaderboardMessages.set(message.id,{message,channelId:message.channelId,page:0});
-      await db.set("leaderboardMessage_"+message.id,{channelId:message.channelId,page:0});
-    }catch(error){
-      console.error("Leaderboard command failed:",error);
-      const errorReply = {content:"❌ حصل خطأ أثناء إرسال الـ Leaderboard.",ephemeral:true};
-      if(interaction.replied || interaction.deferred) await interaction.followUp(errorReply).catch(()=>{});
-      else await interaction.reply(errorReply).catch(()=>{});
+      // If the canonical message still exists in this channel, edit it. Otherwise this
+      // explicit slash command creates the initial message; automatic refresh never does.
+      if (message) {
+        await message.edit({
+          embeds: [await buildLeaderboardEmbed(entries, 0)],
+          components: [buildLeaderboardButtons(0, entries.length)],
+          allowedMentions: { parse: [] }
+        });
+      } else {
+        message = await channel.send({
+          embeds: [await buildLeaderboardEmbed(entries, 0)],
+          components: [buildLeaderboardButtons(0, entries.length)],
+          allowedMentions: { parse: [] }
+        });
+      }
+
+      await saveLeaderboardTracking(message, 0);
+      await pruneOldLeaderboardTracking(message.id);
+      const success = { content: "✅ تم إرسال الـ Leaderboard بنجاح.", ephemeral: true };
+      if (interaction.deferred || interaction.replied) await interaction.followUp(success);
+      else await interaction.reply(success);
+      console.log("Leaderboard command completed using one canonical message:", { messageId: message.id, channelId: message.channelId });
+    } catch (error) {
+      console.error("Leaderboard command failed:", error);
+      const errorReply = { content: "❌ حصل خطأ أثناء إرسال أو تحديث الـ Leaderboard.", ephemeral: true };
+      if (interaction.replied || interaction.deferred) await interaction.followUp(errorReply).catch(() => {});
+      else await interaction.reply(errorReply).catch(() => {});
+    } finally {
+      leaderboardCommandLock = false;
     }
     return;
   }
@@ -1438,71 +1502,49 @@ client.on(Events.InteractionCreate, async interaction => {
     }
     return;
   }
-  if(!interaction.isButton())return;
-  if(interaction.customId.startsWith("leaderboard_prev:")||interaction.customId.startsWith("leaderboard_next:")){
-    const [action,pageText]=interaction.customId.split(":");
-    const currentPage=Math.max(0,Number(pageText)||0);
-    const messageId=interaction.message.id;
-
-    if(leaderboardRefreshLocks.has(messageId)){
-      await interaction.reply({content:"⏳ التحديث شغال بالفعل، استنى لحظة.",ephemeral:true}).catch(()=>{});
+  if (!interaction.isButton()) return;
+  if (interaction.customId.startsWith("leaderboard_prev:") || interaction.customId.startsWith("leaderboard_next:")) {
+    const [action, pageText] = interaction.customId.split(":");
+    const currentPage = Math.max(0, Number(pageText) || 0);
+    const messageId = interaction.message?.id;
+    if (!messageId) {
+      await interaction.reply({ content: "❌ مش قادر أحدد رسالة الـ Leaderboard.", ephemeral: true }).catch(() => {});
+      return;
+    }
+    if (leaderboardRefreshLocks.has(messageId)) {
+      await interaction.reply({ content: "⏳ التحديث شغال بالفعل، استنى لحظة.", ephemeral: true }).catch(() => {});
       return;
     }
 
     leaderboardRefreshLocks.add(messageId);
-    // Acknowledge the button immediately. Edit the channel message directly,
-    // not the interaction webhook (which can return Unknown Message for stale tokens).
-    await interaction.deferUpdate().catch(() => {});
-    try{
-      const entries=await getLeaderboardEntries();
-      if(!entries.length){
-        await interaction.followUp({content:"⚠️ مفيش بيانات حضور كافية لتغيير الصفحة. الـ Leaderboard محفوظ زي ما هو.",ephemeral:true}).catch(()=>{});
+    try {
+      const entries = await getLeaderboardEntries();
+      if (!entries.length) {
+        await interaction.reply({ content: "⚠️ مفيش بيانات حضور كافية لتغيير الصفحة. الـ Leaderboard محفوظ زي ما هو.", ephemeral: true }).catch(() => {});
         return;
       }
+      const pages = Math.max(1, Math.ceil(entries.length / 10));
+      const page = Math.min(Math.max(0, currentPage + (action === "leaderboard_next" ? 1 : -1)), pages - 1);
+      const embed = await buildLeaderboardEmbed(entries, page);
+      const components = [buildLeaderboardButtons(page, entries.length)];
 
-      const pages=Math.max(1,Math.ceil(entries.length/10));
-      const page=Math.min(Math.max(0,currentPage+(action==="leaderboard_next"?1:-1)),pages-1);
-      const updatedEmbed=await buildLeaderboardEmbed(entries,page);
-      const updatedComponents=[buildLeaderboardButtons(page,entries.length)];
-      // Use the exact message that Discord attached to this button interaction.
-      // Do not fetch it again through interaction.channel: that can resolve a stale/wrong
-      // channel context and produce Unknown Message even while the clicked message is valid.
-      const sourceMessage = interaction.message;
-      if (!sourceMessage || sourceMessage.id !== messageId || !sourceMessage.channel?.messages) {
-        throw new Error("The clicked leaderboard message or its channel is unavailable.");
-      }
-
-      // Fetch a fresh message object from the exact channel attached to the interaction.
-      // This avoids editing a stale cached Message instance. It never creates a replacement.
-      let targetMessage;
-      try {
-        targetMessage = await sourceMessage.channel.messages.fetch(messageId);
-      } catch (fetchError) {
-        if (Number(fetchError.code) === 10008) {
-          await interaction.followUp({
-            content:"⚠️ Discord مش قادر يلاقي رسالة الـ Leaderboard دي؛ مفيش رسالة بديلة هتتبعت.",
-            ephemeral:true
-          }).catch(()=>{});
-          console.warn("Leaderboard pagination: source message is missing on fresh fetch:",{messageId});
-          return;
-        }
-        throw fetchError;
-      }
-
-      await targetMessage.edit({
-        embeds:[updatedEmbed],
-        components:updatedComponents,
-        allowedMentions:{parse:[]}
+      // Component update edits the exact message Discord delivered with the interaction.
+      // No channel fetch, message fetch, interaction webhook edit, or replacement send.
+      await interaction.update({
+        embeds: [embed],
+        components,
+        allowedMentions: { parse: [] }
       });
-      leaderboardMessages.set(messageId,{message:targetMessage,channelId:targetMessage.channelId,page});
-      await db.set("leaderboardMessage_"+messageId,{channelId:targetMessage.channelId,page});
-      console.log("Leaderboard page changed after fresh message fetch:",{messageId,page,pages});
-    }catch(error){
-      console.error("Leaderboard page action failed:",{
-        messageId,message:error.message,code:error.code,status:error.status,stack:error.stack
+      await saveLeaderboardTracking(interaction.message, page);
+      console.log("Leaderboard page updated in-place:", { messageId, page, pages });
+    } catch (error) {
+      console.error("Leaderboard page action failed:", {
+        messageId, message: error.message, code: error.code, status: error.status, stack: error.stack
       });
-      await interaction.followUp({content:"❌ مقدرتش أغيّر صفحة الـ Leaderboard. راجع صلاحيات البوت في الروم والـ Deploy Logs.",ephemeral:true}).catch(()=>{});
-    }finally{
+      if (!interaction.replied && !interaction.deferred) {
+        await interaction.reply({ content: "❌ مقدرتش أغيّر صفحة الـ Leaderboard. راجع Deploy Logs.", ephemeral: true }).catch(() => {});
+      }
+    } finally {
       leaderboardRefreshLocks.delete(messageId);
     }
     return;
