@@ -403,6 +403,17 @@ async function ensureKickEventSubscriptions() {
 }
 
 
+async function recordStreamAttendanceEvent(userId, type, at = Date.now()) {
+  const session = await db.get("activeStreamSession").catch(() => null);
+  if (!session) return;
+  session.attendance = session.attendance || {};
+  const record = session.attendance[String(userId)] || {};
+  if (type === "in" && !record.firstClockInAt) record.firstClockInAt = at;
+  if (type === "out") record.lastClockOutAt = at;
+  session.attendance[String(userId)] = record;
+  await db.set("activeStreamSession", session);
+}
+
 async function ensureStreamSession(stream) {
   if (!stream) return null;
   const startedAt = stream.started_at || new Date().toISOString();
@@ -421,14 +432,18 @@ async function ensureStreamSession(stream) {
     .filter(item => item.id.startsWith("kickModeratorUsernameByDiscord_"))
     .map(item => item.id.slice("kickModeratorUsernameByDiscord_".length));
   const expected = [];
+  const attendance = {};
   for (const discordId of registeredIds) {
     expected.push({ discordId, baselineMs: await getMemberWorkMs(discordId) });
+    const status = await db.get("status_" + discordId);
+    if (status === "working") attendance[discordId] = { firstClockInAt: new Date(startedAt).getTime(), lastClockOutAt: null };
   }
   const session = {
     streamId,
     startedAt,
     title: String(stream.title || "Kick Stream"),
     expected,
+    attendance,
     peakViewers: stream.viewer_count == null ? 0 : Number(stream.viewer_count),
     lastViewers: stream.viewer_count == null ? null : Number(stream.viewer_count),
     banCount: 0,
@@ -459,7 +474,10 @@ function buildStreamReportEmbed(session, results, endedAt) {
     if (!items.length) return "لا يوجد";
     return items.slice(0, 18).map(item => {
       if (absentList) return "<@" + item.discordId + "> — دي المرة رقم **" + item.absenceCount + "** للغياب (إجمالي مرات الغياب: " + item.absenceCount + ")";
-      return "<@" + item.discordId + "> — **" + formatWorkDuration(item.workedMs) + "** (حضر " + item.attendanceCount + " ستريم)";
+      const attendance = item.attendance || {};
+      const entered = attendance.firstClockInAt ? " • دخل <t:" + Math.floor(attendance.firstClockInAt / 1000) + ":t>" : "";
+      const exited = attendance.lastClockOutAt ? " • خرج <t:" + Math.floor(attendance.lastClockOutAt / 1000) + ":t>" : "";
+      return "<@" + item.discordId + "> — **" + formatWorkDuration(item.workedMs) + "** (حضر " + item.attendanceCount + " ستريم)" + entered + exited;
     }).join("\n") + (items.length > 18 ? "\n... و " + (items.length - 18) + " آخرين" : "");
   };
   const duration = Math.max(0, new Date(endedAt).getTime() - new Date(session.startedAt).getTime());
@@ -504,7 +522,7 @@ async function finishStreamSession(endedAt = new Date().toISOString()) {
         const countKey = "streamAttendanceCount_" + person.discordId;
         const count = (Number(await db.get(countKey).catch(() => 0)) || 0) + 1;
         await db.set(countKey, count);
-        results.push({ discordId: person.discordId, workedMs, attendanceCount: count });
+        results.push({ discordId: person.discordId, workedMs, attendanceCount: count, attendance: session.attendance?.[person.discordId] || {} });
       } else {
         const countKey = "streamAbsenceCount_" + person.discordId;
         const count = (Number(await db.get(countKey).catch(() => 0)) || 0) + 1;
@@ -784,6 +802,7 @@ async function closeAttendanceSession(userId) {
     db.get("breakStart_"+userId),db.get("totalWorkMs_"+userId)
   ]);
   const start=Number(startValue)||0,breakStart=Number(breakValue)||0,total=Number(totalValue)||0;
+  if (statusValue === "working" || statusValue === "break") await recordStreamAttendanceEvent(userId, "out", Date.now());
   let worked=0;
   if(statusValue==="working"&&start)worked=Math.max(0,Date.now()-start);
   else if(statusValue==="break"&&start)worked=Math.max(0,breakStart-start);
@@ -1457,12 +1476,13 @@ client.on(Events.InteractionCreate, async interaction => {
       if(status==="working")return interaction.editReply({embeds:[responseEmbed("⚠️ أنت مسجل بالفعل","أنت داخل الشيفت بالفعل.",0xf1c40f)]});
       if(status==="break"){
         const bs=Number(await db.get("breakStart_"+userId))||now,ss=Number(await db.get("shiftStart_"+userId))||now;
-        await db.set("shiftStart_"+userId,ss+Math.max(0,now-bs));await db.set("status_"+userId,"working");await db.delete("breakStart_"+userId);await updateBoard();
+        await db.set("shiftStart_"+userId,ss+Math.max(0,now-bs));await db.set("status_"+userId,"working");await db.delete("breakStart_"+userId);await recordStreamAttendanceEvent(userId,"in",now);await updateBoard();
         return interaction.editReply({embeds:[responseEmbed("▶️ رجعت للشيفت","تم إنهاء الـ Break واستكمال وقت الشغل.",0x2ecc71)]});
       }
       await db.set("status_" + userId, "working");
       await db.set("shiftStart_" + userId, now);
       await db.delete("breakStart_" + userId);
+      await recordStreamAttendanceEvent(userId, "in", now);
 
       await updateBoard();
 
