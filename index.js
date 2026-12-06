@@ -914,14 +914,17 @@ async function submitKickModeratorRegistration(interaction) {
   }
   await db.set("kickModeratorByUsername_" + username, discordId);
   await db.set("kickModeratorUsernameByDiscord_" + discordId, username);
-  const kickId = await db.get("kickModeratorDiscord_" + discordId);
-  if (kickId) {
-    const stats = await db.get("moderationStats_" + String(kickId));
-    if (stats) {
-      stats.discordUserId = discordId;
-      stats.moderatorUsername = username;
-      await db.set("moderationStats_" + String(kickId), stats);
-    }
+  // Link any moderation history already recorded for this Kick username.
+  const allStats = await db.all();
+  for (const item of allStats) {
+    if (!item.id.startsWith("moderationStats_")) continue;
+    const stats = item.value || {};
+    if (normalizeKickUsername(stats.moderatorUsername) !== username) continue;
+    stats.discordUserId = discordId;
+    stats.moderatorUsername = username;
+    const kickId = item.id.slice("moderationStats_".length);
+    await db.set(item.id, stats);
+    await db.set("kickModeratorDiscord_" + discordId, kickId);
   }
   await interaction.reply({
     content: "✅ تم تسجيل Kick بنجاح وربط **" + safeLogText(username, 40) + "** بحسابك في Discord: <@" + discordId + ">.",
