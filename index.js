@@ -714,6 +714,7 @@ async function refreshLeaderboardMessages() {
       if (!isLeaderboardContentUnchanged(message.embeds?.[0], embed)) {
         await message.edit({
           embeds: [embed],
+          components: [],
           allowedMentions: { parse: [] }
         });
       }
@@ -1360,7 +1361,7 @@ client.on(Events.InteractionCreate, async interaction => {
       const channel=await client.channels.fetch(LEADERBOARD_CHANNEL_ID);
       if(!channel || typeof channel.send!=="function" || !channel.isTextBased()) throw new Error("Leaderboard destination is not a sendable text channel: "+LEADERBOARD_CHANNEL_ID);
       const entries=await getLeaderboardEntries();
-      const payload={embeds:[await buildLeaderboardEmbed(entries)],allowedMentions:{parse:[]}};
+      const payload={embeds:[await buildLeaderboardEmbed(entries)],components:[],allowedMentions:{parse:[]}};
       let message=await findRecentLeaderboardMessage(channel);
       if(message) await message.edit(payload); else message=await channel.send(payload);
       await saveLeaderboardTracking(message,0);
