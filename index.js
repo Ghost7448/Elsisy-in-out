@@ -484,7 +484,7 @@ function buildStreamReportEmbed(session, results, endedAt) {
   return new EmbedBuilder()
     .setColor(0x8b0000)
     .setTitle("📊 Stream End Report")
-    .setDescription("**القناة:** [" + safeLogText(KICK_USERNAME, 80) + "](https://kick.com/" + encodeURIComponent(KICK_USERNAME) + ")\n**الستريم:** " + safeLogText(session.title, 180) + "\n**بداية:** <t:" + Math.floor(new Date(session.startedAt).getTime()/1000) + ":f>\n**نهاية:** <t:" + Math.floor(new Date(endedAt).getTime()/1000) + ":f>)
+    .setDescription("**القناة:** [" + safeLogText(KICK_USERNAME, 80) + "](https://kick.com/" + encodeURIComponent(KICK_USERNAME) + ")\n**الستريم:** " + safeLogText(session.title, 180) + "\n**بداية:** <t:" + Math.floor(new Date(session.startedAt).getTime()/1000) + ":f>\n**نهاية:** <t:" + Math.floor(new Date(endedAt).getTime()/1000) + ":f>")
     .addFields(
       { name: "⏱️ مدة الستريم", value: "**" + formatWorkDuration(duration) + "**", inline: false },
       { name: "🟢 حضروا (" + attended.length + ")", value: formatRows(attended), inline: false },
