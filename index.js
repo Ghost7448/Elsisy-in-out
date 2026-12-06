@@ -1416,74 +1416,55 @@ client.on(Events.InteractionCreate, async interaction => {
   if(!interaction.isButton())return;
   if(interaction.customId.startsWith("leaderboard_prev:")||interaction.customId.startsWith("leaderboard_next:")){
     const [action,pageText]=interaction.customId.split(":");
-    const currentPage=Number(pageText)||0;
+    const currentPage=Math.max(0,Number(pageText)||0);
     const messageId=interaction.message.id;
 
-    // Acknowledge every leaderboard button before doing any work.
-    // Discord component interactions must be acknowledged quickly.
-    try {
-      await interaction.deferUpdate();
-    } catch (ackError) {
-      console.error("Could not acknowledge leaderboard button interaction:", {
-        message: ackError.message,
-        code: ackError.code,
-        status: ackError.status
-      });
-      return;
-    }
-
     if(leaderboardRefreshLocks.has(messageId)){
-      await interaction.followUp({content:"⏳ التحديث شغال بالفعل، استنى لحظة.",ephemeral:true}).catch(()=>{});
+      await interaction.reply({content:"⏳ التحديث شغال بالفعل، استنى لحظة.",ephemeral:true}).catch(()=>{});
       return;
     }
 
     leaderboardRefreshLocks.add(messageId);
     try{
-      // Do not touch the Discord message unless the database read succeeds.
-      const entries=await getLeaderboardEntries();
+      // Acknowledge the component, then edit its original message through the
+      // interaction webhook. This avoids stale-message fetch/edit races.
+      await interaction.deferUpdate();
 
-      // An empty database result must NEVER replace an existing leaderboard message.
-      // This also protects against temporary/incomplete reads from Supabase.
-      if(entries.length===0){
-        console.warn("Leaderboard page action skipped: database returned zero entries; existing message was preserved.", { messageId, action });
+      const entries=await getLeaderboardEntries();
+      if(!entries.length){
+        console.warn("Leaderboard page action skipped: no entries returned; original leaderboard was not edited.",{messageId,action});
+        await interaction.followUp({content:"⚠️ مفيش بيانات كافية لتحديث الصفحة؛ رسالة الـ Leaderboard فضلت زي ما هي.",ephemeral:true}).catch(()=>{});
         return;
       }
 
       const pages=Math.max(1,Math.ceil(entries.length/10));
       const page=Math.min(Math.max(0,currentPage+(action==="leaderboard_next"?1:-1)),pages-1);
-
-      // Fetch a fresh message object instead of editing a potentially stale cached one.
-      const channel=interaction.channel || await client.channels.fetch(interaction.channelId);
-      if(!channel || !channel.messages) throw new Error("Leaderboard channel is unavailable.");
-      const freshMessage=await channel.messages.fetch(messageId);
-
       const updatedEmbed=await buildLeaderboardEmbed(entries,page);
-      const oldEmbed=freshMessage.embeds?.[0];
+      const updatedComponents=[buildLeaderboardButtons(page,entries.length)];
 
-      // Refresh only edits the original embed when a displayed member, rank, or
-      // formatted work duration has actually changed. The embed timestamp is
-      // refreshed only alongside a real content change.
-      if(isLeaderboardContentUnchanged(oldEmbed,updatedEmbed)){
-        leaderboardMessages.set(messageId,{message:freshMessage,channelId:freshMessage.channelId,page});
-        return;
-      }
-
-      await freshMessage.edit({
+      // Always update the original component message with a complete embed and
+      // matching buttons. Never send an empty embed or remove the message.
+      await interaction.editReply({
         embeds:[updatedEmbed],
-        components:[buildLeaderboardButtons(page,entries.length)]
+        components:updatedComponents,
+        allowedMentions:{parse:[]}
       });
 
-      leaderboardMessages.set(messageId,{message:freshMessage,channelId:freshMessage.channelId,page});
-      await db.set("leaderboardMessage_"+messageId,{channelId:freshMessage.channelId,page});
-
+      leaderboardMessages.set(messageId,{
+        message:interaction.message,
+        channelId:interaction.channelId,
+        page
+      });
+      await db.set("leaderboardMessage_"+messageId,{channelId:interaction.channelId,page});
+      console.log("Leaderboard page changed:",{messageId,page,pages});
     }catch(error){
-      console.error("Leaderboard page/refresh action failed:",{
+      console.error("Leaderboard page action failed:",{
         message:error.message,
         code:error.code,
         status:error.status,
         stack:error.stack
       });
-
+      await interaction.followUp({content:"❌ مقدرتش أغيّر صفحة الـ Leaderboard. الرسالة الأصلية لم يتم حذفها؛ راجع Deploy Logs.",ephemeral:true}).catch(()=>{});
     }finally{
       leaderboardRefreshLocks.delete(messageId);
     }
