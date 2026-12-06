@@ -18,7 +18,6 @@ In Railway → bot service → Variables, configure:
 | `SUPABASE_DB_URL` | Yes | PostgreSQL connection string copied from the Supabase project. |
 | `KICK_API_POLL_MS` | No | Kick live-status polling interval in milliseconds; defaults to 5000 (5 seconds). |
 | `MODERATION_LOG_CHANNEL_ID` | Yes for moderation logs | Discord text channel ID where Ban/Timeout embeds are sent. |
-| `KICK_MODERATOR_USERNAMES` | Yes for Kick registration | Comma-separated allowlist of Kick moderator usernames, e.g. `mod_one,mod_two`. Registration checks this list because the official public API does not expose a documented endpoint to list every channel moderator. |
 | `KICK_WEBHOOK_PATH` | No | Webhook route; defaults to `/kick/webhook`.
 | `SUPABASE_CA_CERT` | No | Supabase database CA certificate in PEM format, only if required by the selected endpoint. |
 | `SUPABASE_CA_CERT_BASE64` | No | Base64 form of the optional CA certificate. Use either CA variable, not both. |
@@ -41,7 +40,7 @@ Do not add `DATABASE_URL` and do not create a Railway PostgreSQL database. The b
 - When the Kick stream starts, the bot mentions role `<@&1529144154045808843>` in the **same message** as the refreshed attendance embed. The bot needs permission to mention that role, and the role must be mentionable or the bot must have permission to mention all roles.
 - `/leaderboard` shows cumulative staff work time and rankings with Previous / Next pagination. It refreshes automatically every 10 seconds when displayed values change.
 - `/total action` posts a persistent moderation summary with total Bans and Timeouts plus per-moderator counts. The same message refreshes every 60 seconds.
-- `/register` posts a Kick moderator registration panel. A moderator uses the **تسجيل كيك** button and enters their Kick username; the bot validates it against `KICK_MODERATOR_USERNAMES` and links it to their Discord account. Linked moderators appear as Discord mentions in `/total action`.
+- `/register` posts a Kick moderator registration panel with a green **تسجيل كيك** button using the custom Kick emoji and a **تغيير اليوزر** button beside it. Members enter their own Kick username; registration is one-time per Discord account. The change button updates the linked Kick username without creating a second registration, and the bot prevents a Kick username from being linked to two Discord accounts. Linked moderators appear as Discord mentions in `/total action`.
 - `/modstats` accepts a Discord member and reads their Kick moderation statistics after their Kick account is linked. `/time`, `/addtime`, and `/removetime` display the Discord member as a mention.
 - Break time is excluded from work totals. Pressing Clock In while on Break resumes the current shift.
 - The bot stores panel and attendance state in the Supabase `public.kv` table.
