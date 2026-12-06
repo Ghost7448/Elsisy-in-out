@@ -818,7 +818,10 @@ async function handleStaffCommand(interaction) {
 
 
 function normalizeKickUsername(value) {
-  return String(value || "").trim().replace(/^@/, "").replace(/^https?:\\/\\/(www\\.)?kick\\.com\\//i, "").replace(/\\/$/, "").toLowerCase();
+  let username = String(value || "").trim().replace(/^@/, "");
+  username = username.replace(/^https?:\/\//i, "");
+  username = username.replace(/^(www\.)?kick\.com\//i, "");
+  return username.replace(/\/$/, "").toLowerCase();
 }
 
 async function buildTotalActionEmbed() {
