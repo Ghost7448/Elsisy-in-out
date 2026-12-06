@@ -8,7 +8,8 @@ const {
   ButtonBuilder,
   ButtonStyle,
   EmbedBuilder,
-  SlashCommandBuilder
+  SlashCommandBuilder,
+  PermissionFlagsBits
 } = require("discord.js");
 
 const db = require("./database");
@@ -265,14 +266,26 @@ async function sendModerationActionLog(payload, eventMessageId) {
   if (!MODERATION_LOG_CHANNEL_ID) { console.warn("Moderation log skipped: MODERATION_LOG_CHANNEL_ID is not configured."); return; }
   const moderator = payload.moderator || {}, target = payload.banned_user || {}, metadata = payload.metadata || {};
   const userId = target.user_id ? String(target.user_id) : "";
-  const createdAt = metadata.created_at || new Date().toISOString(), expiresAt = metadata.expires_at || null, isTimeout = Boolean(expiresAt);
+  const createdAt = metadata.created_at || new Date().toISOString();
+  const expiresAt = metadata.expires_at || null;
+  const isTimeout = Boolean(expiresAt);
+  const durationMs = isTimeout ? Math.max(0, new Date(expiresAt).getTime() - new Date(createdAt).getTime()) : 0;
+  if (userId) {
+    const key = "moderationStats_" + userId;
+    const stats = await db.get(key).catch(() => null) || { ban: 0, timeout: 0, kick: 0 };
+    const type = isTimeout ? "timeout" : "ban";
+    stats[type] = (Number(stats[type]) || 0) + 1;
+    stats.lastAction = { type, moderator: moderator.username || "Unknown", at: createdAt, reason: metadata.reason || "" };
+    await db.set(key, stats);
+  }
   const history = userId ? ((await db.get("kickRecentMessages_" + userId).catch(() => [])) || []) : [];
   const memberLog = history.length
     ? "```ansi\n" + history.slice(-5).map((m, i) => ["١", "٢", "٣", "٤", "٥"][i] + ". " + formatMemberMessage(m.content)).join("\n") + "\n```"
     : "لا توجد رسائل محفوظة لهذا العضو قبل تنفيذ العقوبة.";
-  const embed = new EmbedBuilder().setColor(isTimeout ? 0xf1c40f : 0xe74c3c).setTitle("🛡️ Moderation Action")
+  const color = !isTimeout || durationMs >= 86400000 ? 0xe74c3c : 0xf1c40f;
+  const title = isTimeout ? "⏱️ TIMEOUT Action" : "🔨 BAN Action";
+  const embed = new EmbedBuilder().setColor(color).setTitle(title)
     .addFields(
-      { name: "Action", value: isTimeout ? "TIMEOUT" : "BAN", inline: true },
       { name: "Mod", value: safeLogText(moderator.username, 100), inline: true },
       { name: "User", value: safeLogText(target.username, 100), inline: true },
       { name: "السبب", value: safeLogText(metadata.reason || "لم يتم تحديد سبب", 1000), inline: false },
@@ -699,6 +712,74 @@ async function createOrUpdatePanel() {
   console.log("Attendance panel created.");
 }
 
+function parseWorkDuration(input) {
+  const value = String(input || "").trim().toLowerCase().replace(/\s+/g, "");
+  const matches = [...value.matchAll(/(\d+)([smhd])/g)];
+  if (!matches.length || matches.map(m => m[0]).join("") !== value) return null;
+  const units = { s: 1000, m: 60000, h: 3600000, d: 86400000 };
+  return matches.reduce((sum, m) => sum + Number(m[1]) * units[m[2]], 0);
+}
+async function getMemberWorkMs(userId) {
+  const total = Number(await db.get("totalWorkMs_" + userId)) || 0;
+  const status = await db.get("status_" + userId);
+  const start = Number(await db.get("shiftStart_" + userId)) || 0;
+  const breakStart = Number(await db.get("breakStart_" + userId)) || 0;
+  if (status === "working" && start) return total + Math.max(0, Date.now() - start);
+  if (status === "break" && start) return total + Math.max(0, (breakStart || Date.now()) - start);
+  return total;
+}
+function formatWorkDuration(ms) {
+  const seconds = Math.floor(Math.max(0, ms) / 1000);
+  const days = Math.floor(seconds / 86400), hours = Math.floor((seconds % 86400) / 3600), minutes = Math.floor((seconds % 3600) / 60);
+  return [days ? days + " يوم" : "", hours ? hours + " ساعة" : "", minutes ? minutes + " دقيقة" : ""].filter(Boolean).join(" ") || "أقل من دقيقة";
+}
+async function handleStaffCommand(interaction) {
+  const name = interaction.commandName;
+  if (!["modstats", "time", "addtime", "removetime"].includes(name)) return false;
+  const member = interaction.options.getUser("member", true);
+  const userId = member.id;
+  if (name === "modstats") {
+    await interaction.deferReply({ ephemeral: true });
+    const stats = await db.get("moderationStats_" + userId) || { ban: 0, timeout: 0, kick: 0 };
+    const embed = new EmbedBuilder().setColor(0x8b0000).setTitle("📊 Moderation Stats • " + member.username)
+      .addFields(
+        { name: "Bans", value: String(Number(stats.ban) || 0), inline: true },
+        { name: "Timeouts", value: String(Number(stats.timeout) || 0), inline: true },
+        { name: "Kicks", value: String(Number(stats.kick) || 0) + " (غير متاح رصدها تلقائيًا من أحداث Kick الحالية)", inline: false }
+      );
+    if (stats.lastAction) embed.addFields({ name: "آخر إجراء", value: stats.lastAction.type.toUpperCase() + " • " + new Date(stats.lastAction.at).toLocaleString("en-GB", { timeZone: "Africa/Cairo" }) });
+    await interaction.editReply({ embeds: [embed] });
+    return true;
+  }
+  if (name === "time") {
+    await interaction.deferReply({ ephemeral: true });
+    const ms = await getMemberWorkMs(userId);
+    const embed = new EmbedBuilder().setColor(0x8b0000).setTitle("⏱️ Staff Work Time")
+      .setDescription("**العضو:** " + member + "\n**إجمالي الوقت:** " + formatWorkDuration(ms));
+    await interaction.editReply({ embeds: [embed] });
+    return true;
+  }
+  if (!interaction.memberPermissions?.has(PermissionFlagsBits.ManageGuild)) {
+    await interaction.reply({ content: "❌ الأمر ده محتاج صلاحية Manage Server.", ephemeral: true });
+    return true;
+  }
+  const rawDuration = interaction.options.getString("duration", true);
+  const amount = parseWorkDuration(rawDuration);
+  if (!amount || amount > 3650 * 86400000) {
+    await interaction.reply({ content: "❌ صيغة الوقت غير صحيحة. استخدم مثلًا: 30m أو 2h أو 1d12h.", ephemeral: true });
+    return true;
+  }
+  const current = Number(await db.get("totalWorkMs_" + userId)) || 0;
+  const next = name === "addtime" ? current + amount : Math.max(0, current - amount);
+  await db.set("totalWorkMs_" + userId, next);
+  await updateBoard().catch(error => console.error("Attendance board update after manual time adjustment failed:", error));
+  await interaction.reply({
+    content: (name === "addtime" ? "✅ تمت إضافة " : "✅ تم خصم ") + formatWorkDuration(amount) + " " + (name === "addtime" ? "للعضو " : "من العضو ") + member + ".\n**الإجمالي المسجل:** " + formatWorkDuration(await getMemberWorkMs(userId)),
+    ephemeral: true
+  });
+  return true;
+}
+
 // ================= BUTTON INTERACTIONS =================
 
 function responseEmbed(title, description, color) {
@@ -710,6 +791,16 @@ function responseEmbed(title, description, color) {
 }
 
 client.on(Events.InteractionCreate, async interaction => {
+  if (interaction.isChatInputCommand() && ["modstats", "time", "addtime", "removetime"].includes(interaction.commandName)) {
+    try { await handleStaffCommand(interaction); }
+    catch (error) {
+      console.error("Staff command failed:", error);
+      const reply = { content: "❌ حصل خطأ أثناء تنفيذ الأمر.", ephemeral: true };
+      if (interaction.deferred || interaction.replied) await interaction.followUp(reply).catch(() => {});
+      else await interaction.reply(reply).catch(() => {});
+    }
+    return;
+  }
   if(interaction.isChatInputCommand()&&interaction.commandName==="leaderboard"){
     await interaction.deferReply();
     try{
@@ -955,10 +1046,24 @@ client.on(Events.InteractionCreate, async interaction => {
 });
 
 async function registerLeaderboardCommand(){
-  const command=new SlashCommandBuilder().setName("leaderboard").setDescription("View staff attendance hours and rankings").toJSON();
+  const commands = [
+    new SlashCommandBuilder().setName("leaderboard").setDescription("View staff attendance hours and rankings"),
+    new SlashCommandBuilder().setName("modstats").setDescription("View a member's moderation statistics").addUserOption(o => o.setName("member").setDescription("Member to inspect").setRequired(true)),
+    new SlashCommandBuilder().setName("time").setDescription("View a member's total work time").addUserOption(o => o.setName("member").setDescription("Member to inspect").setRequired(true)),
+    new SlashCommandBuilder().setName("addtime").setDescription("Add work time to a member (Manage Server)").addUserOption(o => o.setName("member").setDescription("Member").setRequired(true)).addStringOption(o => o.setName("duration").setDescription("Examples: 30m, 2h, 1d12h").setRequired(true)),
+    new SlashCommandBuilder().setName("removetime").setDescription("Remove work time from a member (Manage Server)").addUserOption(o => o.setName("member").setDescription("Member").setRequired(true)).addStringOption(o => o.setName("duration").setDescription("Examples: 30m, 2h, 1d12h").setRequired(true))
+  ].map(command => command.toJSON());
   for(const guild of client.guilds.cache.values()){
-    try{const existing=await guild.commands.fetch(),old=existing.find(c=>c.name==="leaderboard");if(old)await old.edit(command);else await guild.commands.create(command);}
-    catch(error){console.warn("Could not register leaderboard in guild "+guild.id+":",error.message);}
+    try {
+      const existing = await guild.commands.fetch();
+      for (const command of commands) {
+        const old = existing.find(item => item.name === command.name);
+        if (old) await old.edit(command);
+        else await guild.commands.create(command);
+      }
+    } catch(error) {
+      console.warn("Could not register slash commands in guild "+guild.id+":",error.message);
+    }
   }
 }
 
