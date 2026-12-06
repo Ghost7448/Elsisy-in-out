@@ -1062,8 +1062,11 @@ function responseEmbed(title, description, color) {
 client.on(Events.InteractionCreate, async interaction => {
   // All slash commands are restricted to the configured staff role.
   if (interaction.isChatInputCommand()) {
-    const hasCommandRole = interaction.inGuild() &&
-      Boolean(interaction.member?.roles?.cache?.has(REQUIRED_COMMAND_ROLE_ID));
+    const roles = interaction.member?.roles;
+    const hasCommandRole = interaction.inGuild() && (
+      Boolean(roles?.cache?.has?.(REQUIRED_COMMAND_ROLE_ID)) ||
+      (Array.isArray(roles) && roles.includes(REQUIRED_COMMAND_ROLE_ID))
+    );
     if (!hasCommandRole) {
       await interaction.reply({
         content: "❌ مش معاك الرتبة المطلوبة لاستخدام أوامر البوت.",
@@ -1164,7 +1167,12 @@ client.on(Events.InteractionCreate, async interaction => {
     return;
   }
   if (interaction.isButton() && (interaction.customId.startsWith("registered_users_prev:") || interaction.customId.startsWith("registered_users_next:"))) {
-    if (!interaction.inGuild() || !interaction.member?.roles?.cache?.has(REQUIRED_COMMAND_ROLE_ID)) {
+    const roles = interaction.member?.roles;
+    const hasCommandRole = interaction.inGuild() && (
+      Boolean(roles?.cache?.has?.(REQUIRED_COMMAND_ROLE_ID)) ||
+      (Array.isArray(roles) && roles.includes(REQUIRED_COMMAND_ROLE_ID))
+    );
+    if (!hasCommandRole) {
       await interaction.reply({ content: "❌ مش معاك الرتبة المطلوبة لاستخدام أوامر البوت.", ephemeral: true }).catch(() => {});
       return;
     }
