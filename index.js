@@ -1449,42 +1449,31 @@ client.on(Events.InteractionCreate, async interaction => {
       const page=Math.min(Math.max(0,currentPage+(action==="leaderboard_next"?1:-1)),pages-1);
       const updatedEmbed=await buildLeaderboardEmbed(entries,page);
       const updatedComponents=[buildLeaderboardButtons(page,entries.length)];
-      const channel = interaction.channel || await client.channels.fetch(interaction.channelId);
-
-      if(!channel || !channel.isTextBased() || !channel.messages){
-        throw new Error("Leaderboard channel is unavailable or not text-based.");
+      // Use the exact message that Discord attached to this button interaction.
+      // Do not fetch it again through interaction.channel: that can resolve a stale/wrong
+      // channel context and produce Unknown Message even while the clicked message is valid.
+      const targetMessage = interaction.message;
+      if (!targetMessage || targetMessage.id !== messageId || typeof targetMessage.edit !== "function") {
+        throw new Error("The clicked leaderboard message is unavailable in this interaction.");
       }
 
-      let targetMessage = null;
       try {
-        targetMessage = await channel.messages.fetch(messageId);
-      } catch (fetchError) {
-        if (Number(fetchError.code) !== 10008) throw fetchError;
-      }
-
-      if(targetMessage){
-        try {
-          await targetMessage.edit({
-            embeds:[updatedEmbed],
-            components:updatedComponents,
-            allowedMentions:{parse:[]}
-          });
-          leaderboardMessages.set(messageId,{message:targetMessage,channelId:channel.id,page});
-          await db.set("leaderboardMessage_"+messageId,{channelId:channel.id,page});
-          console.log("Leaderboard page changed:",{messageId,page,pages});
-        } catch (editError) {
-          // The message may be deleted between fetch() and edit().
-          if (Number(editError.code) !== 10008) throw editError;
-          targetMessage = null;
-        }
-      }
-      if(!targetMessage){
-        // Editing is the only allowed behavior. Discord cannot edit a message that no longer exists.
+        await targetMessage.edit({
+          embeds:[updatedEmbed],
+          components:updatedComponents,
+          allowedMentions:{parse:[]}
+        });
+        leaderboardMessages.set(messageId,{message:targetMessage,channelId:targetMessage.channelId,page});
+        await db.set("leaderboardMessage_"+messageId,{channelId:targetMessage.channelId,page});
+        console.log("Leaderboard page changed on the clicked message:",{messageId,page,pages});
+      } catch (editError) {
+        if (Number(editError.code) !== 10008) throw editError;
+        // A genuinely deleted Discord message cannot be edited. Never send a replacement.
         await interaction.followUp({
-          content:"⚠️ رسالة الـ Leaderboard دي مش موجودة على Discord، ومش هبعت رسالة بديلة. لازم تستخدم رسالة موجودة عشان أقدر أعدّلها.",
+          content:"⚠️ رسالة الـ Leaderboard اتحذفت من Discord؛ مش ممكن نعدّل رسالة محذوفة، ومش هبعت رسالة بديلة.",
           ephemeral:true
         }).catch(()=>{});
-        console.warn("Leaderboard pagination skipped because the original message is missing:",{messageId});
+        console.warn("Leaderboard pagination: clicked message no longer exists:",{messageId});
       }
     }catch(error){
       console.error("Leaderboard page action failed:",{
