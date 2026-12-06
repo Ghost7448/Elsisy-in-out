@@ -634,14 +634,14 @@ async function buildLeaderboardEmbed(entries){
   const embed=new EmbedBuilder().setColor(0x8b0000).setTitle("🏆 Staff Attendance Leaderboard");
   let description="",shown=0,totalChars=embed.data.title.length;
   for(const row of rows){
-    const addition=(description?"\n":"")+row;
+    const addition=(description?"\n\n":"")+row;
     if(totalChars+addition.length>3900)break;
     description+=addition;totalChars+=addition.length;shown++;
   }
   embed.setDescription(description||"لسه مفيش ساعات حضور مسجلة.");
   let chunk=[],chunkLength=0,fieldNumber=shown+1,fieldCount=0;
   for(let i=shown;i<rows.length && fieldCount<20;i++){
-    const row=rows[i],addition=(chunk.length?"\n":"")+row;
+    const row=rows[i],addition=(chunk.length?"\n\n":"")+row;
     if(chunkLength+addition.length>950 || totalChars+addition.length+35>5700){
       if(!chunk.length)break;
       const value=chunk.join("\n");
