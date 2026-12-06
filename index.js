@@ -692,26 +692,9 @@ async function refreshLeaderboardMessages(){
       console.log("Leaderboard auto-updated:",id);
     }catch(error){
       if(Number(error.code)===10008){
-        try {
-          const channel = await client.channels.fetch(item.channelId || item.message.channelId);
-          if (!channel || !channel.isTextBased() || !channel.send) throw new Error("Cannot recreate leaderboard: channel unavailable.");
-          const pages = Math.max(1, Math.ceil(entries.length / 10));
-          const page = Math.min(Number(item.page) || 0, pages - 1);
-          const replacement = await channel.send({
-            embeds:[await buildLeaderboardEmbed(entries,page)],
-            components:[buildLeaderboardButtons(page,entries.length)],
-            allowedMentions:{parse:[]}
-          });
-          leaderboardMessages.delete(id);
-          await db.delete("leaderboardMessage_"+id).catch(()=>{});
-          leaderboardMessages.set(replacement.id,{message:replacement,channelId:channel.id,page});
-          await db.set("leaderboardMessage_"+replacement.id,{channelId:channel.id,page});
-          console.warn("Recreated deleted leaderboard during auto-refresh:",{oldMessageId:id,newMessageId:replacement.id});
-        } catch (recreateError) {
-          console.error("Could not recreate deleted leaderboard:",{messageId:id,message:recreateError.message,code:recreateError.code});
-          leaderboardMessages.delete(id);
-          await db.delete("leaderboardMessage_"+id).catch(()=>{});
-        }
+        // Never create a replacement message. A deleted Discord message cannot be edited;
+        // keep its saved tracking record so the bot never silently switches to a new post.
+        console.warn("Leaderboard message is missing; auto-refresh skipped without sending a replacement:",{messageId:id});
       }else{
         console.error("Leaderboard auto-refresh failed; will retry next minute:",{
           messageId:id,message:error.message,code:error.code,status:error.status
@@ -741,27 +724,8 @@ async function restoreLeaderboardMessages(){
       console.log("Restored leaderboard auto-refresh tracking:",messageId);
     }catch(error){
       if(Number(error.code)===10008){
-        try {
-          const channel = await client.channels.fetch(channelId);
-          const entries = await getLeaderboardEntries();
-          if (!channel || !channel.isTextBased() || !channel.send || !entries.length) {
-            throw new Error("Cannot restore deleted leaderboard: channel unavailable or no entries.");
-          }
-          const pages = Math.max(1, Math.ceil(entries.length / 10));
-          const safePage = Math.min(page, pages - 1);
-          const replacement = await channel.send({
-            embeds:[await buildLeaderboardEmbed(entries,safePage)],
-            components:[buildLeaderboardButtons(safePage,entries.length)],
-            allowedMentions:{parse:[]}
-          });
-          await db.delete(item.id).catch(()=>{});
-          await db.set("leaderboardMessage_"+replacement.id,{channelId:channel.id,page:safePage});
-          leaderboardMessages.set(replacement.id,{message:replacement,channelId:channel.id,page:safePage});
-          console.warn("Recreated missing leaderboard during startup:",{oldMessageId:messageId,newMessageId:replacement.id});
-        } catch (recreateError) {
-          console.error("Could not recreate missing leaderboard during startup:",messageId,recreateError.message);
-          await db.delete(item.id).catch(()=>{});
-        }
+        // Preserve the stored message ID. Do not send a replacement post on startup.
+        console.warn("Saved leaderboard message is missing; keeping its tracking record and not creating another:",messageId);
       }else if(Number(error.code)===10003){
         await db.delete(item.id).catch(()=>{});
         console.warn("Removed leaderboard tracking for deleted channel:",messageId);
@@ -1508,20 +1472,12 @@ client.on(Events.InteractionCreate, async interaction => {
         }
       }
       if(!targetMessage){
-        const replacementMessage = await channel.send({
-          embeds:[updatedEmbed],
-          components:updatedComponents,
-          allowedMentions:{parse:[]}
-        });
-        leaderboardMessages.delete(messageId);
-        await db.delete("leaderboardMessage_"+messageId).catch(()=>{});
-        leaderboardMessages.set(replacementMessage.id,{message:replacementMessage,channelId:channel.id,page});
-        await db.set("leaderboardMessage_"+replacementMessage.id,{channelId:channel.id,page});
+        // Editing is the only allowed behavior. Discord cannot edit a message that no longer exists.
         await interaction.followUp({
-          content:"⚠️ رسالة الـ Leaderboard القديمة مش موجودة، فأنشأت رسالة جديدة بالتحديث.",
+          content:"⚠️ رسالة الـ Leaderboard دي مش موجودة على Discord، ومش هبعت رسالة بديلة. لازم تستخدم رسالة موجودة عشان أقدر أعدّلها.",
           ephemeral:true
         }).catch(()=>{});
-        console.warn("Recreated missing leaderboard message after pagination:",{oldMessageId:messageId,newMessageId:replacementMessage.id});
+        console.warn("Leaderboard pagination skipped because the original message is missing:",{messageId});
       }
     }catch(error){
       console.error("Leaderboard page action failed:",{
