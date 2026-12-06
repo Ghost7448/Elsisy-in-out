@@ -35,7 +35,6 @@ const KICK_USERNAME = (
 
 const KICK_CLIENT_ID = process.env.KICK_CLIENT_ID;
 const KICK_CLIENT_SECRET = process.env.KICK_CLIENT_SECRET;
-const KICK_MODERATOR_USERNAMES = [...new Set((process.env.KICK_MODERATOR_USERNAMES || "").split(",").map(name => name.trim().replace(/^@/, "").toLowerCase()).filter(Boolean))];
 const MODERATION_LOG_CHANNEL_ID = process.env.MODERATION_LOG_CHANNEL_ID || "";
 const KICK_WEBHOOK_PATH = process.env.KICK_WEBHOOK_PATH || "/kick/webhook";
 // Check Kick live status every 5 seconds by default.
@@ -817,11 +816,14 @@ async function handleStaffCommand(interaction) {
 }
 
 
-function normalizeKickUsername(value) {
+function cleanKickUsername(value) {
   let username = String(value || "").trim().replace(/^@/, "");
   username = username.replace(/^https?:\/\//i, "");
   username = username.replace(/^(www\.)?kick\.com\//i, "");
-  return username.replace(/\/$/, "").toLowerCase();
+  return username.replace(/\/$/, "");
+}
+function normalizeKickUsername(value) {
+  return cleanKickUsername(value).toLowerCase();
 }
 
 async function buildTotalActionEmbed() {
@@ -878,43 +880,54 @@ async function createRegistrationPanel(interaction) {
   const embed = new EmbedBuilder()
     .setColor(0x8b0000)
     .setTitle("📝 تسجيل مود Kick")
-    .setDescription("اضغط على الزر بالأسفل وسجّل اسم المستخدم الخاص بك على Kick.\nهيتم التأكد إن اليوزر موجود ضمن قائمة مودات القناة، وبعدها ربط حساب Kick بحساب Discord بتاعك.")
+    .setDescription("اكتب يوزر Kick بتاعك زي ما هو بالظبط عشان نربطه بحساب Discord بتاعك.\\nلو غيرت يوزرك بعد كده استخدم زر تغيير اليوزر.\\nالتسجيل مرة واحدة فقط لكل حساب Discord.")
     .setFooter({ text: "Kick Moderator Registration" });
   const row = new ActionRowBuilder().addComponents(
-    new ButtonBuilder().setCustomId("kick_register_open").setLabel("تسجيل كيك").setEmoji("🎮").setStyle(ButtonStyle.Primary)
+    new ButtonBuilder()
+      .setCustomId("kick_register_open")
+      .setLabel("تسجيل كيك")
+      .setEmoji({ id: "1529200674783629433", name: "Kick" })
+      .setStyle(ButtonStyle.Success),
+    new ButtonBuilder()
+      .setCustomId("kick_change_username_open")
+      .setLabel("تغيير اليوزر")
+      .setEmoji("✏️")
+      .setStyle(ButtonStyle.Secondary)
   );
   await interaction.reply({ embeds: [embed], components: [row] });
 }
 
 async function submitKickModeratorRegistration(interaction) {
   const usernameRaw = interaction.fields.getTextInputValue("kick_username");
+  const displayUsername = cleanKickUsername(usernameRaw);
   const username = normalizeKickUsername(usernameRaw);
-  if (!/^[a-zA-Z0-9_]{1,25}$/.test(username)) {
+  if (!/^[a-zA-Z0-9_]{1,25}$/.test(displayUsername)) {
     await interaction.reply({ content: "❌ اكتب يوزر Kick صحيح من غير رابط أو مسافات.", ephemeral: true });
     return;
   }
-  if (!KICK_MODERATOR_USERNAMES.length) {
-    await interaction.reply({ content: "⚠️ قائمة مودات Kick مش متضبطة. خلي الإدارة تضيف KICK_MODERATOR_USERNAMES في Railway Variables.", ephemeral: true });
-    return;
-  }
-  if (!KICK_MODERATOR_USERNAMES.includes(username)) {
-    await interaction.reply({ content: "❌ اليوزر **" + safeLogText(username, 40) + "** مش موجود في قائمة مودات Kick.", ephemeral: true });
-    return;
-  }
+
   const discordId = interaction.user.id;
+  const existingKick = await db.get("kickModeratorUsernameByDiscord_" + discordId);
+  const alreadyRegistered = await db.get("kickModeratorRegistered_" + discordId);
+  if (existingKick || alreadyRegistered) {
+    await interaction.reply({
+      content: "⚠️ أنت سجلت حساب Kick قبل كده. لو غيرت اليوزر استخدم زر **تغيير اليوزر** بدل التسجيل من جديد.",
+      ephemeral: true
+    });
+    return;
+  }
+
   const existingOwner = await db.get("kickModeratorByUsername_" + username);
   if (existingOwner && String(existingOwner) !== discordId) {
     await interaction.reply({ content: "❌ يوزر Kick ده مربوط بالفعل بحساب Discord تاني. كلم الإدارة.", ephemeral: true });
     return;
   }
-  const existingKick = await db.get("kickModeratorUsernameByDiscord_" + discordId);
-  if (existingKick && existingKick !== username) {
-    await interaction.reply({ content: "❌ حساب Discord بتاعك مربوط بيوزر Kick تاني بالفعل. كلم الإدارة لتعديل الربط.", ephemeral: true });
-    return;
-  }
+
   await db.set("kickModeratorByUsername_" + username, discordId);
   await db.set("kickModeratorUsernameByDiscord_" + discordId, username);
-  // Link any moderation history already recorded for this Kick username.
+  await db.set("kickModeratorDisplayUsername_" + discordId, displayUsername);
+  await db.set("kickModeratorRegistered_" + discordId, true);
+
   const allStats = await db.all();
   for (const item of allStats) {
     if (!item.id.startsWith("moderationStats_")) continue;
@@ -926,8 +939,60 @@ async function submitKickModeratorRegistration(interaction) {
     await db.set(item.id, stats);
     await db.set("kickModeratorDiscord_" + discordId, kickId);
   }
+
   await interaction.reply({
-    content: "✅ تم تسجيل Kick بنجاح وربط **" + safeLogText(username, 40) + "** بحسابك في Discord: <@" + discordId + ">.",
+    content: "✅ تم تسجيل Kick بنجاح وربط **" + safeLogText(displayUsername, 40) + "** بحسابك في Discord: <@" + discordId + ">.",
+    ephemeral: true,
+    allowedMentions: { users: [discordId] }
+  });
+}
+
+async function submitKickModeratorUsernameChange(interaction) {
+  const usernameRaw = interaction.fields.getTextInputValue("kick_username");
+  const displayUsername = cleanKickUsername(usernameRaw);
+  const username = normalizeKickUsername(usernameRaw);
+  if (!/^[a-zA-Z0-9_]{1,25}$/.test(displayUsername)) {
+    await interaction.reply({ content: "❌ اكتب يوزر Kick صحيح من غير رابط أو مسافات.", ephemeral: true });
+    return;
+  }
+
+  const discordId = interaction.user.id;
+  const oldUsername = await db.get("kickModeratorUsernameByDiscord_" + discordId);
+  if (!oldUsername) {
+    await interaction.reply({ content: "❌ أنت لسه مسجلتش حساب Kick. استخدم زر **تسجيل كيك** الأول.", ephemeral: true });
+    return;
+  }
+
+  if (normalizeKickUsername(oldUsername) === username) {
+    await interaction.reply({ content: "ℹ️ ده نفس اليوزر المسجل عندك بالفعل.", ephemeral: true });
+    return;
+  }
+
+  const existingOwner = await db.get("kickModeratorByUsername_" + username);
+  if (existingOwner && String(existingOwner) !== discordId) {
+    await interaction.reply({ content: "❌ يوزر Kick ده مربوط بحساب Discord تاني بالفعل.", ephemeral: true });
+    return;
+  }
+
+  await db.delete("kickModeratorByUsername_" + normalizeKickUsername(oldUsername));
+  await db.set("kickModeratorByUsername_" + username, discordId);
+  await db.set("kickModeratorUsernameByDiscord_" + discordId, username);
+  await db.set("kickModeratorDisplayUsername_" + discordId, displayUsername);
+  await db.set("kickModeratorRegistered_" + discordId, true);
+
+  const kickId = await db.get("kickModeratorDiscord_" + discordId);
+  if (kickId) {
+    const statsKey = "moderationStats_" + String(kickId);
+    const stats = await db.get(statsKey);
+    if (stats) {
+      stats.moderatorUsername = username;
+      stats.discordUserId = discordId;
+      await db.set(statsKey, stats);
+    }
+  }
+
+  await interaction.reply({
+    content: "✅ تم تغيير يوزر Kick من **" + safeLogText(oldUsername, 40) + "** إلى **" + safeLogText(displayUsername, 40) + "** مع الاحتفاظ بإحصائياتك وربط حسابك: <@" + discordId + ">.",
     ephemeral: true,
     allowedMentions: { users: [discordId] }
   });
@@ -968,9 +1033,23 @@ client.on(Events.InteractionCreate, async interaction => {
     catch (error) { console.error("Kick registration failed:", error); await interaction.reply({ content: "❌ حصل خطأ أثناء تسجيل حساب Kick.", ephemeral: true }).catch(() => {}); }
     return;
   }
-  if (interaction.isButton() && interaction.customId === "kick_register_open") {
-    const modal = new ModalBuilder().setCustomId("kick_register_modal").setTitle("تسجيل حساب Kick");
-    const input = new TextInputBuilder().setCustomId("kick_username").setLabel("Kick Username").setPlaceholder("اكتب اليوزر بدون @").setStyle(TextInputStyle.Short).setRequired(true).setMaxLength(40);
+  if (interaction.isModalSubmit() && interaction.customId === "kick_change_username_modal") {
+    try { await submitKickModeratorUsernameChange(interaction); }
+    catch (error) { console.error("Kick username change failed:", error); await interaction.reply({ content: "❌ حصل خطأ أثناء تغيير يوزر Kick.", ephemeral: true }).catch(() => {}); }
+    return;
+  }
+  if (interaction.isButton() && (interaction.customId === "kick_register_open" || interaction.customId === "kick_change_username_open")) {
+    const isChange = interaction.customId === "kick_change_username_open";
+    const modal = new ModalBuilder()
+      .setCustomId(isChange ? "kick_change_username_modal" : "kick_register_modal")
+      .setTitle(isChange ? "تغيير يوزر Kick" : "تسجيل حساب Kick");
+    const input = new TextInputBuilder()
+      .setCustomId("kick_username")
+      .setLabel("Kick Username")
+      .setPlaceholder("اكتب اليوزر زي ما هو على Kick")
+      .setStyle(TextInputStyle.Short)
+      .setRequired(true)
+      .setMaxLength(25);
     modal.addComponents(new ActionRowBuilder().addComponents(input));
     await interaction.showModal(modal);
     return;
