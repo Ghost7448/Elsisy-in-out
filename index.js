@@ -1371,20 +1371,27 @@ client.on(Events.InteractionCreate, async interaction => {
     return;
   }
   if(interaction.isChatInputCommand()&&interaction.commandName==="leaderboard"){
-    await interaction.deferReply();
     try{
       const entries=await getLeaderboardEntries();
-      // Never publish an empty result that could be mistaken for a cleared leaderboard.
+      // Keep the interaction response private; publish the actual leaderboard as a separate channel message.
       if(entries.length===0){
-        await interaction.editReply("⚠️ مفيش بيانات حضور متاحة حاليًا. أي Leaderboard موجود بالفعل هيفضل زي ما هو.");
+        await interaction.reply({content:"⚠️ مفيش بيانات حضور متاحة حاليًا. أي Leaderboard موجود بالفعل هيفضل زي ما هو.",ephemeral:true});
         return;
       }
-      const message=await interaction.editReply({embeds:[await buildLeaderboardEmbed(entries,0)],components:[buildLeaderboardButtons(0,entries.length)]});
+      await interaction.reply({content:"✅ تم إرسال الـ Leaderboard بنجاح.",ephemeral:true});
+      const channel = interaction.channel;
+      if(!channel || !channel.isTextBased() || !channel.send) {
+        await interaction.followUp({content:"❌ مش قادر أبعت الـ Leaderboard في القناة دي.",ephemeral:true}).catch(()=>{});
+        return;
+      }
+      const message=await channel.send({embeds:[await buildLeaderboardEmbed(entries,0)],components:[buildLeaderboardButtons(0,entries.length)]});
       leaderboardMessages.set(message.id,{message,channelId:message.channelId,page:0});
       await db.set("leaderboardMessage_"+message.id,{channelId:message.channelId,page:0});
     }catch(error){
       console.error("Leaderboard command failed:",error);
-      await interaction.editReply("حصل خطأ أثناء تحميل الـ Leaderboard.");
+      const errorReply = {content:"❌ حصل خطأ أثناء إرسال الـ Leaderboard.",ephemeral:true};
+      if(interaction.replied || interaction.deferred) await interaction.followUp(errorReply).catch(()=>{});
+      else await interaction.reply(errorReply).catch(()=>{});
     }
     return;
   }
