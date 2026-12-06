@@ -1162,23 +1162,6 @@ function buildRegisteredUsersEmbed(users) {
     .setTimestamp();
 }
 
-function buildRegisteredUsersButtons(page, count) {
-  const pageCount = Math.max(1, Math.ceil(count / 10));
-  return new ActionRowBuilder().addComponents(
-    new ButtonBuilder()
-      .setCustomId("registered_users_prev:" + page)
-      .setLabel("Previous")
-      .setEmoji("◀️")
-      .setStyle(ButtonStyle.Secondary)
-      .setDisabled(page <= 0),
-    new ButtonBuilder()
-      .setCustomId("registered_users_next:" + page)
-      .setLabel("Next")
-      .setEmoji("▶️")
-      .setStyle(ButtonStyle.Secondary)
-      .setDisabled(page >= pageCount - 1)
-  );
-}
 
 async function refreshTotalActionMessages() {
   const records = (await db.all()).filter(item => item.id.startsWith("totalActionMessage_"));
@@ -1355,7 +1338,8 @@ client.on(Events.InteractionCreate, async interaction => {
       await interaction.deferReply({ ephemeral: true });
       const users = await getRegisteredKickUsers();
       await interaction.editReply({
-        embeds: [buildRegisteredUsersEmbed(users, 0)],
+        embeds: [buildRegisteredUsersEmbed(users)],
+        components: [],
         allowedMentions: { parse: [] }
       });
     } catch (error) {
