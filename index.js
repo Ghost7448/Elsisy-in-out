@@ -19,6 +19,7 @@ const DISCORD_TOKEN = process.env.TOKEN || process.env.DISCORD_TOKEN;
 const SHIFT_CHANNEL_ID =
   process.env.SHIFT_CHANNEL_ID || "1503153290928717990";
 const LIVE_ANNOUNCE_ROLE_ID = "1529144154045808843";
+const LIVE_ANNOUNCE_ROLE_ID_2 = "1552071475643687073";
 
 const KICK_USERNAME = (
   process.env.KICK_USERNAME ||
@@ -390,7 +391,7 @@ async function updateBoard(announcement = null) {
   try {
     await statusMessage.edit({
       content: announcement || null,
-      allowedMentions: announcement ? { parse: [], roles: [LIVE_ANNOUNCE_ROLE_ID] } : { parse: [] },
+      allowedMentions: announcement ? { parse: [], roles: [LIVE_ANNOUNCE_ROLE_ID, LIVE_ANNOUNCE_ROLE_ID_2] } : { parse: [] },
       embeds: [buildAttendanceEmbed(lists)],
       components: [buildButtons()]
     });
@@ -448,7 +449,7 @@ async function refreshKickStatus() {
       const changed=!previousKnown||previousLive!==currentLive;
       if(changed){
         // Keep the role mention and attendance embed together in one message.
-        await updateBoard(wentLive ? "<@&" + LIVE_ANNOUNCE_ROLE_ID + ">" : null);
+        await updateBoard(wentLive ? "<@&" + LIVE_ANNOUNCE_ROLE_ID + "> | <@&" + LIVE_ANNOUNCE_ROLE_ID_2 + ">" : null);
       }
       if(!currentLive){const closed=await clockOutEveryone();if(closed)await updateBoard();}
 
