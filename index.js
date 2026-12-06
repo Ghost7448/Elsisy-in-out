@@ -278,17 +278,11 @@ async function sendModerationActionLog(payload, eventMessageId) {
   const moderator = payload.moderator || {}, target = payload.banned_user || {}, metadata = payload.metadata || {};
   const userId = target.user_id ? String(target.user_id) : "";
   const createdAt = metadata.created_at || new Date().toISOString();
-  const expiresAt = metadata.expires_at || payload.expires_at || null;
-  const expiresAtMs = expiresAt ? new Date(expiresAt).getTime() : NaN;
-  const isTimeout = Number.isFinite(expiresAtMs);
+  const expiresAt = metadata.expires_at || null;
+  const isTimeout = Boolean(expiresAt);
   const logChannelId = isTimeout ? TIMEOUT_LOG_CHANNEL_ID : BAN_LOG_CHANNEL_ID;
-  const requiredChannelEnv = isTimeout ? "TIMEOUT_LOG_CHANNEL_ID" : "BAN_LOG_CHANNEL_ID";
-  console.log("[Moderation] Received " + (isTimeout ? "TIMEOUT" : "BAN") +
-    " event; expires_at=" + (expiresAt || "null") + "; destination=" + (logChannelId || "NOT_CONFIGURED"));
-  if (!logChannelId) {
-    throw new Error(requiredChannelEnv + " is missing; moderation event was not marked as processed.");
-  }
-  const durationMs = isTimeout ? Math.max(0, expiresAtMs - new Date(createdAt).getTime()) : 0;
+  if (!logChannelId) { console.warn((isTimeout ? "Timeout" : "Ban") + " log skipped: configure " + (isTimeout ? "TIMEOUT_LOG_CHANNEL_ID" : "BAN_LOG_CHANNEL_ID") + "."); return; }
+  const durationMs = isTimeout ? Math.max(0, new Date(expiresAt).getTime() - new Date(createdAt).getTime()) : 0;
   const type = isTimeout ? "timeout" : "ban";
   const moderatorId = moderator.user_id || moderator.id || "";
   const countEventKey = eventMessageId ? "kickModerationCounted_" + eventMessageId : "";
@@ -1521,3 +1515,193 @@ client.on(Events.InteractionCreate, async interaction => {
       return interaction.editReply({
         embeds: [
           responseEmbed(
+            "✅ تم تسجيل دخولك بنجاح!",
+            "يلا على اللايف!\n[اضغط هنا للدخول إلى البث](" + liveUrl + ")",
+            0x2ecc71
+          )
+        ]
+      });
+    }
+
+    // CLOCK OUT
+    if (interaction.customId === "attendance_clock_out") {
+      if (status !== "working" && status !== "break") {
+        return interaction.editReply({
+          embeds: [
+            responseEmbed(
+              "⚠️ أنت مش داخل شيفت",
+              "لازم تعمل Clock In الأول.",
+              0xf1c40f
+            )
+          ]
+        });
+      }
+
+      await closeAttendanceSession(userId);
+      await updateBoard();
+
+      return interaction.editReply({
+        embeds: [
+          responseEmbed(
+            "📤 تم تسجيل خروجك",
+            "تم تحويل حالتك إلى OUT بنجاح.",
+            0xe74c3c
+          )
+        ]
+      });
+    }
+
+    // BREAK TOGGLE
+    if (interaction.customId === "attendance_break") {
+      if (status === "off") {
+        return interaction.editReply({
+          embeds: [
+            responseEmbed(
+              "⚠️ مش داخل شيفت",
+              "اعمل Clock In الأول عشان تقدر تبدأ Break.",
+              0xf1c40f
+            )
+          ]
+        });
+      }
+
+      if (status === "working") {
+        await db.set("status_" + userId, "break");
+        await db.set("breakStart_" + userId, now);
+
+        await updateBoard();
+
+        return interaction.editReply({
+          embeds: [
+            responseEmbed(
+              "☕ بدأت فترة الـ Break",
+              "لما تخلص اضغط زر Break / Resume تاني.",
+              0xf1c40f
+            )
+          ]
+        });
+      }
+
+      if (status === "break") {
+        const bs=Number(await db.get("breakStart_"+userId))||now,ss=Number(await db.get("shiftStart_"+userId))||now;
+        await db.set("shiftStart_"+userId,ss+Math.max(0,now-bs));
+        await db.set("status_" + userId, "working");
+        await db.delete("breakStart_" + userId);
+
+        await updateBoard();
+
+        return interaction.editReply({
+          embeds: [
+            responseEmbed(
+              "▶️ انتهت فترة الـ Break",
+              "رجعت للشيفت تاني.",
+              0x2ecc71
+            )
+          ]
+        });
+      }
+    }
+  } catch (error) {
+    console.error("Button interaction error:", error);
+
+    return interaction.editReply({
+      embeds: [
+        responseEmbed(
+          "❌ حصل خطأ",
+          "مقدرتش أتأكد من حالة اللايف أو أسجل العملية. حاول تاني بعد شوية.",
+          0xe74c3c
+        )
+      ]
+    }).catch(() => {});
+  }
+});
+
+async function registerLeaderboardCommand(){
+  const commands = [
+    new SlashCommandBuilder().setName("leaderboard").setDescription("View staff attendance hours and rankings"),
+    new SlashCommandBuilder().setName("users").setDescription("List all Discord users linked to Kick accounts"),
+    new SlashCommandBuilder().setName("total").setDescription("Total moderation statistics").addSubcommand(sub => sub.setName("action").setDescription("Show total bans and timeouts for all Kick moderators")),
+    new SlashCommandBuilder().setName("register").setDescription("Post the Kick moderator registration panel"),
+    new SlashCommandBuilder().setName("modstats").setDescription("View a member's moderation statistics").addUserOption(o => o.setName("member").setDescription("Member to inspect").setRequired(true)),
+    new SlashCommandBuilder().setName("time").setDescription("View a member's total work time").addUserOption(o => o.setName("member").setDescription("Member to inspect").setRequired(true)),
+    new SlashCommandBuilder().setName("addtime").setDescription("Add work time to a member (Manage Server)").addUserOption(o => o.setName("member").setDescription("Member").setRequired(true)).addStringOption(o => o.setName("duration").setDescription("Examples: 30m, 2h, 1d12h").setRequired(true)),
+    new SlashCommandBuilder().setName("removetime").setDescription("Remove work time from a member (Manage Server)").addUserOption(o => o.setName("member").setDescription("Member").setRequired(true)).addStringOption(o => o.setName("duration").setDescription("Examples: 30m, 2h, 1d12h").setRequired(true))
+  ].map(command => command.toJSON());
+  for(const guild of client.guilds.cache.values()){
+    try {
+      const existing = await guild.commands.fetch();
+      for (const command of commands) {
+        const old = existing.find(item => item.name === command.name);
+        if (old) await old.edit(command);
+        else await guild.commands.create(command);
+      }
+    } catch(error) {
+      console.warn("Could not register slash commands in guild "+guild.id+":",error.message);
+    }
+  }
+}
+
+// ================= READY =================
+
+client.once(Events.ClientReady, async readyClient => {
+  console.log("Logged in as " + readyClient.user.tag);
+
+  try {
+    await db.init();
+  } catch (error) {
+    console.error("Supabase database initialization failed:", error);
+    process.exit(1);
+    return;
+  }
+
+  startKickWebhookServer();
+
+  await registerLeaderboardCommand();
+
+  try {
+    await restoreLeaderboardMessages();
+  } catch (error) {
+    console.error("Could not restore saved leaderboard messages:", error);
+  }
+
+  try {
+    await refreshKickStatus();
+  } catch (error) {
+    console.error("Initial Kick status check failed:", error.message);
+  }
+
+  try {
+    await createOrUpdatePanel();
+  } catch (error) {
+    console.error("Attendance panel could not be created yet:", error.message);
+    console.error("The bot will retry creating the panel automatically.");
+  }
+
+  setInterval(async()=>{
+    try{await refreshKickStatus();}catch(error){console.error("Kick status check failed:",error.message);}
+    if(!statusMessage){try{await createOrUpdatePanel();}catch(error){console.error("Attendance panel retry failed:",error.message);}}
+  },KICK_API_POLL_MS);
+
+  // Refresh tracked leaderboard messages every 10 seconds; durations include seconds for visible live changes.
+  setInterval(async()=>{
+    try{
+      await refreshLeaderboardMessages();
+    }catch(error){
+      console.error("Leaderboard auto-refresh cycle failed; will retry in 10 seconds:",error);
+    }
+  },10000);
+
+  setInterval(async () => {
+    try { await refreshTotalActionMessages(); }
+    catch (error) { console.error("Total Action auto-refresh cycle failed:", error); }
+  }, 60000);
+
+  console.log("Leaderboard LIVE auto-refresh enabled: every 10 seconds.");
+  console.log("Total Action auto-refresh enabled: every 60 seconds.");
+  console.log("Attendance system startup completed.");
+});
+
+// ================= LOGIN =================
+
+client.login(DISCORD_TOKEN);
+
