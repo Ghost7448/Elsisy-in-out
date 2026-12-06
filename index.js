@@ -207,8 +207,7 @@ function buildLeaderboardEmbed(entries,page){
 }
 function buildLeaderboardButtons(page,count){const pages=Math.max(1,Math.ceil(count/10));return new ActionRowBuilder().addComponents(
   new ButtonBuilder().setCustomId("leaderboard_prev:"+page).setLabel("Previous").setEmoji("◀️").setStyle(ButtonStyle.Secondary).setDisabled(page<=0),
-  new ButtonBuilder().setCustomId("leaderboard_next:"+page).setLabel("Next").setEmoji("▶️").setStyle(ButtonStyle.Secondary).setDisabled(page>=pages-1),
-  new ButtonBuilder().setCustomId("leaderboard_refresh:"+page).setLabel("Refresh").setEmoji("🔄").setStyle(ButtonStyle.Secondary));}
+  new ButtonBuilder().setCustomId("leaderboard_next:"+page).setLabel("Next").setEmoji("▶️").setStyle(ButtonStyle.Secondary).setDisabled(page>=pages-1));}
 
 // Compare only the visible leaderboard content. Discord embed timestamps are deliberately
 // excluded so Refresh never changes the message date/time unless a displayed value changed.
@@ -489,7 +488,7 @@ client.on(Events.InteractionCreate, async interaction => {
     return;
   }
   if(!interaction.isButton())return;
-  if(interaction.customId.startsWith("leaderboard_prev:")||interaction.customId.startsWith("leaderboard_next:")||interaction.customId.startsWith("leaderboard_refresh:")){
+  if(interaction.customId.startsWith("leaderboard_prev:")||interaction.customId.startsWith("leaderboard_next:")){
     const [action,pageText]=interaction.customId.split(":");
     const currentPage=Number(pageText)||0;
     const messageId=interaction.message.id;
@@ -520,23 +519,12 @@ client.on(Events.InteractionCreate, async interaction => {
       // An empty database result must NEVER replace an existing leaderboard message.
       // This also protects against temporary/incomplete reads from Supabase.
       if(entries.length===0){
-        console.warn("Leaderboard button action skipped: database returned zero entries; existing message was preserved.", {
-          messageId,
-          action
-        });
-        if(action==="leaderboard_refresh"){
-          await interaction.followUp({
-            content:"⚠️ قاعدة البيانات رجّعت بيانات فاضية؛ سيبت الـ Leaderboard القديم زي ما هو وممسحتوش.",
-            ephemeral:true
-          }).catch(()=>{});
-        }
+        console.warn("Leaderboard page action skipped: database returned zero entries; existing message was preserved.", { messageId, action });
         return;
       }
 
       const pages=Math.max(1,Math.ceil(entries.length/10));
-      const page=action==="leaderboard_refresh"
-        ? Math.min(currentPage,pages-1)
-        : Math.min(Math.max(0,currentPage+(action==="leaderboard_next"?1:-1)),pages-1);
+      const page=Math.min(Math.max(0,currentPage+(action==="leaderboard_next"?1:-1)),pages-1);
 
       // Fetch a fresh message object instead of editing a potentially stale cached one.
       const channel=interaction.channel || await client.channels.fetch(interaction.channelId);
@@ -549,15 +537,9 @@ client.on(Events.InteractionCreate, async interaction => {
       // Refresh only edits the original embed when a displayed member, rank, or
       // formatted work duration has actually changed. The embed timestamp is
       // refreshed only alongside a real content change.
-      if(action==="leaderboard_refresh" &&
-         isLeaderboardContentUnchanged(oldEmbed,updatedEmbed)){
+      if(isLeaderboardContentUnchanged(oldEmbed,updatedEmbed)){
         leaderboardMessages.set(messageId,{message:freshMessage,page});
-        await interaction.followUp({
-          content:"ℹ️ مفيش أي تغييرات جديدة. ساعات الحضور والترتيب زي ما هما، والـ Leaderboard متغيرش.",
-          ephemeral:true
-        }).catch(error=>{
-          console.warn("Could not send no-changes confirmation:",error.message);
-        });
+        return;
         return;
       }
 
@@ -567,11 +549,7 @@ client.on(Events.InteractionCreate, async interaction => {
       });
 
       leaderboardMessages.set(messageId,{message:freshMessage,page});
-      if(action==="leaderboard_refresh"){
-        await interaction.followUp({content:"✅ تم تحديث الـ Leaderboard فورياً.",ephemeral:true}).catch(error=>{
-          console.warn("Leaderboard refreshed, but confirmation could not be sent:",error.message);
-        });
-      }
+
     }catch(error){
       console.error("Leaderboard page/refresh action failed:",{
         message:error.message,
@@ -579,14 +557,7 @@ client.on(Events.InteractionCreate, async interaction => {
         status:error.status,
         stack:error.stack
       });
-      if(action==="leaderboard_refresh"){
-        await interaction.followUp({
-          content:"❌ فشل التحديث، لكن رسالة الـ Leaderboard القديمة لم يتم حذفها. راجع Logs لمعرفة السبب.",
-          ephemeral:true
-        }).catch(followUpError=>{
-          console.warn("Could not send leaderboard error notice:",followUpError.message);
-        });
-      }
+
     }finally{
       leaderboardRefreshLocks.delete(messageId);
     }
