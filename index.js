@@ -329,8 +329,8 @@ async function sendModerationActionLog(payload, eventMessageId) {
   const title = isTimeout ? "⏱️ TIMEOUT Action" : "🔨 BAN Action";
   const embed = new EmbedBuilder().setColor(color).setTitle(title)
     .addFields(
-      { name: "Mod", value: safeLogText(moderator.username, 100), inline: true },
-      { name: "User", value: safeLogText(target.username, 100), inline: true },
+      { name: "Mod", value: (await getRegisteredDiscordIdByKickUsername(moderator.username) ? "<@" + await getRegisteredDiscordIdByKickUsername(moderator.username) + "> — " : "") + "**" + safeLogText(moderator.username, 100) + "**", inline: true },
+      { name: "User", value: (await getRegisteredDiscordIdByKickUsername(target.username) ? "<@" + await getRegisteredDiscordIdByKickUsername(target.username) + "> — " : "") + "**" + safeLogText(target.username, 100) + "**", inline: true },
       { name: "السبب", value: safeLogText(metadata.reason || "لم يتم تحديد سبب", 1000), inline: false },
       { name: "المدة", value: isTimeout ? formatModerationDuration(createdAt, expiresAt) : "دائم", inline: true },
       { name: "Member Log • آخر 5 رسائل", value: memberLog, inline: false }
@@ -473,18 +473,20 @@ async function updateStreamViewerSnapshot(stream) {
   }
 }
 
-function buildStreamReportEmbed(session, results, endedAt) {
+async function buildStreamReportEmbed(session, results, endedAt) {
   const attended = results.filter(item => item.workedMs > 0);
   const absent = results.filter(item => item.workedMs <= 0);
-  const formatRows = (items, absentList = false) => {
+  const formatRows = async (items, absentList = false) => {
     if (!items.length) return "لا يوجد";
-    return items.slice(0, 18).map(item => {
-      if (absentList) return "<@" + item.discordId + "> — دي المرة رقم **" + item.absenceCount + "** للغياب (إجمالي مرات الغياب: " + item.absenceCount + ")";
+    const rows = await Promise.all(items.slice(0, 18).map(async item => {
+      const member = await formatDiscordMemberLabel(item.discordId);
+      if (absentList) return member + " — دي المرة رقم **" + item.absenceCount + "** للغياب (إجمالي مرات الغياب: " + item.absenceCount + ")";
       const attendance = item.attendance || {};
       const entered = attendance.firstClockInAt ? " • دخل <t:" + Math.floor(attendance.firstClockInAt / 1000) + ":t>" : "";
       const exited = attendance.lastClockOutAt ? " • خرج <t:" + Math.floor(attendance.lastClockOutAt / 1000) + ":t>" : "";
-      return "<@" + item.discordId + "> — **" + formatWorkDuration(item.workedMs) + "** (حضر " + item.attendanceCount + " ستريم)" + entered + exited;
-    }).join("\n") + (items.length > 18 ? "\n... و " + (items.length - 18) + " آخرين" : "");
+      return member + " — **" + formatWorkDuration(item.workedMs) + "** (حضر " + item.attendanceCount + " ستريم)" + entered + exited;
+    }));
+    return rows.join("\n") + (items.length > 18 ? "\n... و " + (items.length - 18) + " آخرين" : "");
   };
   const duration = Math.max(0, new Date(endedAt).getTime() - new Date(session.startedAt).getTime());
   return new EmbedBuilder()
@@ -493,8 +495,8 @@ function buildStreamReportEmbed(session, results, endedAt) {
     .setDescription("**القناة:** [" + safeLogText(KICK_USERNAME, 80) + "](https://kick.com/" + encodeURIComponent(KICK_USERNAME) + ")\n**الستريم:** " + safeLogText(session.title, 180) + "\n**بداية:** <t:" + Math.floor(new Date(session.startedAt).getTime()/1000) + ":f>\n**نهاية:** <t:" + Math.floor(new Date(endedAt).getTime()/1000) + ":f>")
     .addFields(
       { name: "⏱️ مدة الستريم", value: "**" + formatWorkDuration(duration) + "**", inline: false },
-      { name: "🟢 حضروا (" + attended.length + ")", value: formatRows(attended), inline: false },
-      { name: "🔴 محضروش (" + absent.length + ")", value: formatRows(absent, true), inline: false },
+      { name: "🟢 حضروا (" + attended.length + ")", value: await formatRows(attended), inline: false },
+      { name: "🔴 محضروش (" + absent.length + ")", value: await formatRows(absent, true), inline: false },
       { name: "🔨 Bans أثناء الستريم", value: String(Number(session.banCount) || 0), inline: true },
       { name: "⏱️ Timeouts أثناء الستريم", value: String(Number(session.timeoutCount) || 0), inline: true },
       { name: "👀 المشاهدون عند الإغلاق (آخر قراءة قبل الإغلاق)", value: session.lastViewers == null ? "غير متاح" : String(session.lastViewers), inline: true },
@@ -542,7 +544,7 @@ async function finishStreamSession(endedAt = new Date().toISOString()) {
     if (!channel || !channel.isTextBased() || !channel.send) {
       throw new Error("STREAM_REPORT_CHANNEL_ID is inaccessible or not a text channel.");
     }
-    const embed = buildStreamReportEmbed(session, results, endedAt);
+    const embed = await buildStreamReportEmbed(session, results, endedAt);
     await channel.send({ embeds: [embed], allowedMentions: { parse: [] } });
     await db.set(reportKey, true);
     await db.delete("activeStreamSession");
@@ -607,9 +609,13 @@ async function getLeaderboardEntries() {
   }
   return entries.sort((a,b)=>b.milliseconds-a.milliseconds);
 }
-function buildLeaderboardEmbed(entries,page){
+async function buildLeaderboardEmbed(entries,page){
   const size=10,pages=Math.max(1,Math.ceil(entries.length/size)),p=Math.min(Math.max(0,page),pages-1),slice=entries.slice(p*size,(p+1)*size);
-  const desc=slice.length?slice.map((e,i)=>{const rank=p*size+i+1,medal=rank===1?"🥇":rank===2?"🥈":rank===3?"🥉":"**"+rank+".**";return medal+" <@"+e.userId+"> — **"+formatDuration(e.milliseconds)+"**";}).join("\n"):"لسه مفيش ساعات حضور مسجلة.";
+  const rows = await Promise.all(slice.map(async (e,i)=>{
+    const rank=p*size+i+1,medal=rank===1?"🥇":rank===2?"🥈":rank===3?"🥉":"**"+rank+".**";
+    return medal+" "+await formatDiscordMemberLabel(e.userId)+" — **"+formatDuration(e.milliseconds)+"**";
+  }));
+  const desc=rows.length?rows.join("\n"):"لسه مفيش ساعات حضور مسجلة.";
   return new EmbedBuilder().setColor(0x8b0000).setTitle("🏆 Staff Attendance Leaderboard").setDescription(desc).setFooter({text:"Page "+(p+1)+" / "+pages+" • LIVE • Updates every 10 seconds"}).setTimestamp();
 }
 function buildLeaderboardButtons(page,count){const pages=Math.max(1,Math.ceil(count/10));return new ActionRowBuilder().addComponents(
@@ -650,7 +656,7 @@ async function refreshLeaderboardMessages(){
       const channel=await client.channels.fetch(item.channelId || item.message.channelId);
       if(!channel || !channel.messages) throw new Error("Leaderboard channel is unavailable.");
       const freshMessage=await channel.messages.fetch(id);
-      const nextEmbed=buildLeaderboardEmbed(entries,page);
+      const nextEmbed=await buildLeaderboardEmbed(entries,page);
 
       // Keep the existing message and timestamp untouched when visible data is identical.
       if(isLeaderboardContentUnchanged(freshMessage.embeds?.[0],nextEmbed)){
@@ -709,20 +715,15 @@ async function restoreLeaderboardMessages(){
   }
 }
 
-function formatMemberList(userIds) {
+async function formatMemberList(userIds) {
   if (!userIds.length) return "لا يوجد";
-
-  const lines = userIds.map(id => "<@" + id + ">");
+  const lines = await Promise.all(userIds.map(id => formatDiscordMemberLabel(id)));
   let value = lines.join("\n");
-
-  if (value.length > 1000) {
-    value = value.slice(0, 990) + "\n…";
-  }
-
+  if (value.length > 1000) value = value.slice(0, 990) + "\n…";
   return value;
 }
 
-function buildAttendanceEmbed(lists) {
+async function buildAttendanceEmbed(lists) {
   const statusText = !kickStatusKnown
     ? "⚪ جاري التحقق من حالة اللايف..."
     : kickLive
@@ -739,17 +740,17 @@ function buildAttendanceEmbed(lists) {
     .addFields(
       {
         name: "🟢 IN (" + lists.working.length + ")",
-        value: formatMemberList(lists.working),
+        value: await formatMemberList(lists.working),
         inline: true
       },
       {
         name: "🔴 OUT (" + lists.off.length + ")",
-        value: formatMemberList(lists.off),
+        value: await formatMemberList(lists.off),
         inline: true
       },
       {
         name: "🟡 BREAK (" + lists.break.length + ")",
-        value: formatMemberList(lists.break),
+        value: await formatMemberList(lists.break),
         inline: true
       }
     )
@@ -793,7 +794,7 @@ async function updateBoard(announcement = null) {
     await statusMessage.edit({
       content: announcement || null,
       allowedMentions: announcement ? { parse: [], roles: [LIVE_ANNOUNCE_ROLE_ID, LIVE_ANNOUNCE_ROLE_ID_2] } : { parse: [] },
-      embeds: [buildAttendanceEmbed(lists)],
+      embeds: [await buildAttendanceEmbed(lists)],
       components: [buildButtons()]
     });
   } catch (error) {
@@ -907,7 +908,7 @@ async function createOrUpdatePanel() {
   const lists = await getAttendanceLists();
 
   statusMessage = await channel.send({
-    embeds: [buildAttendanceEmbed(lists)],
+    embeds: [await buildAttendanceEmbed(lists)],
     components: [buildButtons()],
     allowedMentions: { parse: [] }
   });
@@ -948,7 +949,8 @@ async function handleStaffCommand(interaction) {
     const stats = kickModeratorId
       ? await db.get("moderationStats_" + String(kickModeratorId)) || { ban: 0, timeout: 0, kick: 0 }
       : await db.get("moderationStats_" + userId) || { ban: 0, timeout: 0, kick: 0 };
-    const embed = new EmbedBuilder().setColor(0x8b0000).setTitle("📊 Moderation Stats • " + member.username)
+    const linkedKickUsername = await getKickDisplayUsername(userId);
+    const embed = new EmbedBuilder().setColor(0x8b0000).setTitle("📊 Moderation Stats • " + member.username + (linkedKickUsername ? " (" + linkedKickUsername + ")" : ""))
       .addFields(
         { name: "Bans", value: String(Number(stats.ban) || 0), inline: true },
         { name: "Timeouts", value: String(Number(stats.timeout) || 0), inline: true },
@@ -962,7 +964,7 @@ async function handleStaffCommand(interaction) {
     await interaction.deferReply({ ephemeral: true });
     const ms = await getMemberWorkMs(userId);
     const embed = new EmbedBuilder().setColor(0x8b0000).setTitle("⏱️ Staff Work Time")
-      .setDescription("**العضو:** <@" + userId + ">\n**إجمالي الوقت:** " + formatWorkDuration(ms));
+      .setDescription("**العضو:** " + await formatDiscordMemberLabel(userId) + "\n**إجمالي الوقت:** " + formatWorkDuration(ms));
     await interaction.editReply({ embeds: [embed] });
     return true;
   }
@@ -992,12 +994,33 @@ async function handleStaffCommand(interaction) {
   }
   await updateBoard().catch(error => console.error("Attendance board update after manual time adjustment failed:", error));
   await interaction.reply({
-    content: (name === "addtime" ? "✅ تمت إضافة " : "✅ تم خصم ") + formatWorkDuration(amount) + " " + (name === "addtime" ? "للعضو " : "من العضو ") + "<@" + userId + ">." + "\n**الإجمالي الجديد:** " + formatWorkDuration(await getMemberWorkMs(userId)),
+    content: (name === "addtime" ? "✅ تمت إضافة " : "✅ تم خصم ") + formatWorkDuration(amount) + " " + (name === "addtime" ? "للعضو " : "من العضو ") + await formatDiscordMemberLabel(userId) + "." + "\n**الإجمالي الجديد:** " + formatWorkDuration(await getMemberWorkMs(userId)),
     ephemeral: true
   });
   return true;
 }
 
+
+async function getKickDisplayUsername(discordId) {
+  if (!discordId) return null;
+  const display = await db.get("kickModeratorDisplayUsername_" + String(discordId)).catch(() => null);
+  const stored = await db.get("kickModeratorUsernameByDiscord_" + String(discordId)).catch(() => null);
+  const username = String(display || stored || "").trim();
+  return username ? safeLogText(username, 40) : null;
+}
+
+async function formatDiscordMemberLabel(discordId) {
+  const mention = "<@" + String(discordId) + ">";
+  const kickUsername = await getKickDisplayUsername(discordId);
+  return kickUsername ? mention + " (**" + kickUsername + "**)" : mention;
+}
+
+async function getRegisteredDiscordIdByKickUsername(username) {
+  const normalized = normalizeKickUsername(username);
+  if (!normalized) return null;
+  const discordId = await db.get("kickModeratorByUsername_" + normalized).catch(() => null);
+  return discordId ? String(discordId) : null;
+}
 
 function cleanKickUsername(value) {
   let username = String(value || "").trim().replace(/^@/, "");
@@ -1018,12 +1041,12 @@ async function buildTotalActionEmbed() {
 
   const totalBans = moderators.reduce((sum, item) => sum + (Number(item.stats.ban) || 0), 0);
   const totalTimeouts = moderators.reduce((sum, item) => sum + (Number(item.stats.timeout) || 0), 0);
-  const rows = moderators.map((item, index) => {
+  const rows = await Promise.all(moderators.map(async (item, index) => {
     const label = item.stats.discordUserId
-      ? "<@" + item.stats.discordUserId + ">"
+      ? await formatDiscordMemberLabel(item.stats.discordUserId)
       : safeLogText(item.stats.moderatorUsername || ("Kick ID " + item.kickId), 80);
     return (index + 1) + ". " + label + " — 🔨 **" + (Number(item.stats.ban) || 0) + "** Bans | ⏱️ **" + (Number(item.stats.timeout) || 0) + "** Timeouts";
-  });
+  }));
   const description = rows.length ? rows.slice(0, 35).join("\n") : "لسه مفيش عقوبات مسجلة.";
   return new EmbedBuilder()
     .setColor(0x8b0000)
@@ -1335,7 +1358,7 @@ client.on(Events.InteractionCreate, async interaction => {
         await interaction.editReply("⚠️ مفيش بيانات حضور متاحة حاليًا. أي Leaderboard موجود بالفعل هيفضل زي ما هو.");
         return;
       }
-      const message=await interaction.editReply({embeds:[buildLeaderboardEmbed(entries,0)],components:[buildLeaderboardButtons(0,entries.length)]});
+      const message=await interaction.editReply({embeds:[await buildLeaderboardEmbed(entries,0)],components:[buildLeaderboardButtons(0,entries.length)]});
       leaderboardMessages.set(message.id,{message,channelId:message.channelId,page:0});
       await db.set("leaderboardMessage_"+message.id,{channelId:message.channelId,page:0});
     }catch(error){
@@ -1416,7 +1439,7 @@ client.on(Events.InteractionCreate, async interaction => {
       if(!channel || !channel.messages) throw new Error("Leaderboard channel is unavailable.");
       const freshMessage=await channel.messages.fetch(messageId);
 
-      const updatedEmbed=buildLeaderboardEmbed(entries,page);
+      const updatedEmbed=await buildLeaderboardEmbed(entries,page);
       const oldEmbed=freshMessage.embeds?.[0];
 
       // Refresh only edits the original embed when a displayed member, rank, or
@@ -1498,192 +1521,3 @@ client.on(Events.InteractionCreate, async interaction => {
       return interaction.editReply({
         embeds: [
           responseEmbed(
-            "✅ تم تسجيل دخولك بنجاح!",
-            "يلا على اللايف!\n[اضغط هنا للدخول إلى البث](" + liveUrl + ")",
-            0x2ecc71
-          )
-        ]
-      });
-    }
-
-    // CLOCK OUT
-    if (interaction.customId === "attendance_clock_out") {
-      if (status !== "working" && status !== "break") {
-        return interaction.editReply({
-          embeds: [
-            responseEmbed(
-              "⚠️ أنت مش داخل شيفت",
-              "لازم تعمل Clock In الأول.",
-              0xf1c40f
-            )
-          ]
-        });
-      }
-
-      await closeAttendanceSession(userId);
-      await updateBoard();
-
-      return interaction.editReply({
-        embeds: [
-          responseEmbed(
-            "📤 تم تسجيل خروجك",
-            "تم تحويل حالتك إلى OUT بنجاح.",
-            0xe74c3c
-          )
-        ]
-      });
-    }
-
-    // BREAK TOGGLE
-    if (interaction.customId === "attendance_break") {
-      if (status === "off") {
-        return interaction.editReply({
-          embeds: [
-            responseEmbed(
-              "⚠️ مش داخل شيفت",
-              "اعمل Clock In الأول عشان تقدر تبدأ Break.",
-              0xf1c40f
-            )
-          ]
-        });
-      }
-
-      if (status === "working") {
-        await db.set("status_" + userId, "break");
-        await db.set("breakStart_" + userId, now);
-
-        await updateBoard();
-
-        return interaction.editReply({
-          embeds: [
-            responseEmbed(
-              "☕ بدأت فترة الـ Break",
-              "لما تخلص اضغط زر Break / Resume تاني.",
-              0xf1c40f
-            )
-          ]
-        });
-      }
-
-      if (status === "break") {
-        const bs=Number(await db.get("breakStart_"+userId))||now,ss=Number(await db.get("shiftStart_"+userId))||now;
-        await db.set("shiftStart_"+userId,ss+Math.max(0,now-bs));
-        await db.set("status_" + userId, "working");
-        await db.delete("breakStart_" + userId);
-
-        await updateBoard();
-
-        return interaction.editReply({
-          embeds: [
-            responseEmbed(
-              "▶️ انتهت فترة الـ Break",
-              "رجعت للشيفت تاني.",
-              0x2ecc71
-            )
-          ]
-        });
-      }
-    }
-  } catch (error) {
-    console.error("Button interaction error:", error);
-
-    return interaction.editReply({
-      embeds: [
-        responseEmbed(
-          "❌ حصل خطأ",
-          "مقدرتش أتأكد من حالة اللايف أو أسجل العملية. حاول تاني بعد شوية.",
-          0xe74c3c
-        )
-      ]
-    }).catch(() => {});
-  }
-});
-
-async function registerLeaderboardCommand(){
-  const commands = [
-    new SlashCommandBuilder().setName("leaderboard").setDescription("View staff attendance hours and rankings"),
-    new SlashCommandBuilder().setName("users").setDescription("List all Discord users linked to Kick accounts"),
-    new SlashCommandBuilder().setName("total").setDescription("Total moderation statistics").addSubcommand(sub => sub.setName("action").setDescription("Show total bans and timeouts for all Kick moderators")),
-    new SlashCommandBuilder().setName("register").setDescription("Post the Kick moderator registration panel"),
-    new SlashCommandBuilder().setName("modstats").setDescription("View a member's moderation statistics").addUserOption(o => o.setName("member").setDescription("Member to inspect").setRequired(true)),
-    new SlashCommandBuilder().setName("time").setDescription("View a member's total work time").addUserOption(o => o.setName("member").setDescription("Member to inspect").setRequired(true)),
-    new SlashCommandBuilder().setName("addtime").setDescription("Add work time to a member (Manage Server)").addUserOption(o => o.setName("member").setDescription("Member").setRequired(true)).addStringOption(o => o.setName("duration").setDescription("Examples: 30m, 2h, 1d12h").setRequired(true)),
-    new SlashCommandBuilder().setName("removetime").setDescription("Remove work time from a member (Manage Server)").addUserOption(o => o.setName("member").setDescription("Member").setRequired(true)).addStringOption(o => o.setName("duration").setDescription("Examples: 30m, 2h, 1d12h").setRequired(true))
-  ].map(command => command.toJSON());
-  for(const guild of client.guilds.cache.values()){
-    try {
-      const existing = await guild.commands.fetch();
-      for (const command of commands) {
-        const old = existing.find(item => item.name === command.name);
-        if (old) await old.edit(command);
-        else await guild.commands.create(command);
-      }
-    } catch(error) {
-      console.warn("Could not register slash commands in guild "+guild.id+":",error.message);
-    }
-  }
-}
-
-// ================= READY =================
-
-client.once(Events.ClientReady, async readyClient => {
-  console.log("Logged in as " + readyClient.user.tag);
-
-  try {
-    await db.init();
-  } catch (error) {
-    console.error("Supabase database initialization failed:", error);
-    process.exit(1);
-    return;
-  }
-
-  startKickWebhookServer();
-
-  await registerLeaderboardCommand();
-
-  try {
-    await restoreLeaderboardMessages();
-  } catch (error) {
-    console.error("Could not restore saved leaderboard messages:", error);
-  }
-
-  try {
-    await refreshKickStatus();
-  } catch (error) {
-    console.error("Initial Kick status check failed:", error.message);
-  }
-
-  try {
-    await createOrUpdatePanel();
-  } catch (error) {
-    console.error("Attendance panel could not be created yet:", error.message);
-    console.error("The bot will retry creating the panel automatically.");
-  }
-
-  setInterval(async()=>{
-    try{await refreshKickStatus();}catch(error){console.error("Kick status check failed:",error.message);}
-    if(!statusMessage){try{await createOrUpdatePanel();}catch(error){console.error("Attendance panel retry failed:",error.message);}}
-  },KICK_API_POLL_MS);
-
-  // Refresh tracked leaderboard messages every 10 seconds; durations include seconds for visible live changes.
-  setInterval(async()=>{
-    try{
-      await refreshLeaderboardMessages();
-    }catch(error){
-      console.error("Leaderboard auto-refresh cycle failed; will retry in 10 seconds:",error);
-    }
-  },10000);
-
-  setInterval(async () => {
-    try { await refreshTotalActionMessages(); }
-    catch (error) { console.error("Total Action auto-refresh cycle failed:", error); }
-  }, 60000);
-
-  console.log("Leaderboard LIVE auto-refresh enabled: every 10 seconds.");
-  console.log("Total Action auto-refresh enabled: every 60 seconds.");
-  console.log("Attendance system startup completed.");
-});
-
-// ================= LOGIN =================
-
-client.login(DISCORD_TOKEN);
