@@ -178,7 +178,7 @@ function escapeRegExp(value) {
 }
 
 function formatMemberMessage(value) {
-  const message = safeLogText(value, 125).replace(/[\r\n]+/g, " ").replace(/\s+/g, " ").trim();
+  const message = safeLogText(value, 125).replace(/[\u0000-\u001f\u007f]/g, " ").replace(/\s+/g, " ").trim();
   const green = "\u001b[2;32m";
   const red = "\u001b[2;31m";
   const reset = "\u001b[0m";
