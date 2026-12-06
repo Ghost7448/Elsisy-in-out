@@ -814,7 +814,7 @@ client.once(Events.ClientReady, async readyClient => {
     try{
       await refreshLeaderboardMessages();
     }catch(error){
-      console.error("Leaderboard auto-refresh cycle failed; will retry in 60 seconds:",error);
+      console.error("Leaderboard auto-refresh cycle failed; will retry in 10 seconds:",error);
     }
   },10000);
 
