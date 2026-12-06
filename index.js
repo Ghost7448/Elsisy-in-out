@@ -226,34 +226,77 @@ const leaderboardRefreshLocks=new Set();
 async function refreshLeaderboardMessages(){
   if(!leaderboardMessages.size)return;
 
-  // Read the latest data before editing any leaderboard message.
-  // If the database is temporarily unavailable, leave every message untouched.
+  // Read the latest data first. A failed/empty read must never clear a posted leaderboard.
   const entries=await getLeaderboardEntries();
-
-  // Never overwrite an already populated leaderboard with an empty result.
   if(entries.length===0){
     console.warn("Leaderboard auto-refresh skipped: database returned zero entries; existing messages were preserved.");
     return;
   }
 
   for(const [id,item] of leaderboardMessages){
-    const pages=Math.max(1,Math.ceil(entries.length/10));
-    const page=Math.min(item.page,pages-1);
+    if(leaderboardRefreshLocks.has(id)) continue;
+    leaderboardRefreshLocks.add(id);
 
     try{
-      await item.message.edit({
-        embeds:[buildLeaderboardEmbed(entries,page)],
+      const pages=Math.max(1,Math.ceil(entries.length/10));
+      const page=Math.min(item.page,pages-1);
+      const channel=await client.channels.fetch(item.channelId || item.message.channelId);
+      if(!channel || !channel.messages) throw new Error("Leaderboard channel is unavailable.");
+      const freshMessage=await channel.messages.fetch(id);
+      const nextEmbed=buildLeaderboardEmbed(entries,page);
+
+      // Keep the existing message and timestamp untouched when visible data is identical.
+      if(isLeaderboardContentUnchanged(freshMessage.embeds?.[0],nextEmbed)){
+        leaderboardMessages.set(id,{message:freshMessage,channelId:channel.id,page});
+        continue;
+      }
+
+      await freshMessage.edit({
+        embeds:[nextEmbed],
         components:[buildLeaderboardButtons(page,entries.length)]
       });
-      item.page=page;
+
+      leaderboardMessages.set(id,{message:freshMessage,channelId:channel.id,page});
+      await db.set("leaderboardMessage_"+id,{channelId:channel.id,page});
+      console.log("Leaderboard auto-updated:",id);
     }catch(error){
-      // Do not stop tracking a leaderboard because of a temporary Discord/API error.
-      // Remove it only when Discord confirms that the message no longer exists.
       if(Number(error.code)===10008){
         leaderboardMessages.delete(id);
-        console.warn("Leaderboard message no longer exists; stopped tracking it:",error.message);
+        await db.delete("leaderboardMessage_"+id).catch(()=>{});
+        console.warn("Leaderboard message was deleted outside the bot; stopped tracking it:",id);
       }else{
-        console.warn("Leaderboard auto-refresh failed; will retry next cycle:",error.message);
+        console.error("Leaderboard auto-refresh failed; will retry next minute:",{
+          messageId:id,message:error.message,code:error.code,status:error.status
+        });
+      }
+    }finally{
+      leaderboardRefreshLocks.delete(id);
+    }
+  }
+}
+
+async function restoreLeaderboardMessages(){
+  const saved=await db.all();
+  const records=saved.filter(item=>item.id.startsWith("leaderboardMessage_"));
+
+  for(const item of records){
+    const messageId=item.id.slice("leaderboardMessage_".length);
+    const channelId=item.value?.channelId;
+    const page=Number(item.value?.page)||0;
+    if(!channelId) continue;
+
+    try{
+      const channel=await client.channels.fetch(channelId);
+      if(!channel || !channel.messages) throw new Error("Saved leaderboard channel is unavailable.");
+      const message=await channel.messages.fetch(messageId);
+      leaderboardMessages.set(messageId,{message,channelId,page});
+      console.log("Restored leaderboard auto-refresh tracking:",messageId);
+    }catch(error){
+      if(Number(error.code)===10008 || Number(error.code)===10003){
+        await db.delete(item.id).catch(()=>{});
+        console.warn("Removed stale leaderboard tracking record:",messageId);
+      }else{
+        console.error("Could not restore leaderboard tracking:",messageId,error.message);
       }
     }
   }
@@ -480,7 +523,8 @@ client.on(Events.InteractionCreate, async interaction => {
         return;
       }
       const message=await interaction.editReply({embeds:[buildLeaderboardEmbed(entries,0)],components:[buildLeaderboardButtons(0,entries.length)]});
-      leaderboardMessages.set(message.id,{message,page:0});
+      leaderboardMessages.set(message.id,{message,channelId:message.channelId,page:0});
+      await db.set("leaderboardMessage_"+message.id,{channelId:message.channelId,page:0});
     }catch(error){
       console.error("Leaderboard command failed:",error);
       await interaction.editReply("حصل خطأ أثناء تحميل الـ Leaderboard.");
@@ -538,8 +582,7 @@ client.on(Events.InteractionCreate, async interaction => {
       // formatted work duration has actually changed. The embed timestamp is
       // refreshed only alongside a real content change.
       if(isLeaderboardContentUnchanged(oldEmbed,updatedEmbed)){
-        leaderboardMessages.set(messageId,{message:freshMessage,page});
-        return;
+        leaderboardMessages.set(messageId,{message:freshMessage,channelId:freshMessage.channelId,page});
         return;
       }
 
@@ -548,7 +591,8 @@ client.on(Events.InteractionCreate, async interaction => {
         components:[buildLeaderboardButtons(page,entries.length)]
       });
 
-      leaderboardMessages.set(messageId,{message:freshMessage,page});
+      leaderboardMessages.set(messageId,{message:freshMessage,channelId:freshMessage.channelId,page});
+      await db.set("leaderboardMessage_"+messageId,{channelId:freshMessage.channelId,page});
 
     }catch(error){
       console.error("Leaderboard page/refresh action failed:",{
@@ -737,6 +781,12 @@ client.once(Events.ClientReady, async readyClient => {
   await registerLeaderboardCommand();
 
   try {
+    await restoreLeaderboardMessages();
+  } catch (error) {
+    console.error("Could not restore saved leaderboard messages:", error);
+  }
+
+  try {
     await refreshKickStatus();
   } catch (error) {
     console.error("Initial Kick status check failed:", error.message);
@@ -753,9 +803,17 @@ client.once(Events.ClientReady, async readyClient => {
     try{await refreshKickStatus();}catch(error){console.error("Kick status check failed:",error.message);}
     if(!statusMessage){try{await createOrUpdatePanel();}catch(error){console.error("Attendance panel retry failed:",error.message);}}
   },KICK_API_POLL_MS);
-  // Leaderboard messages are intentionally NOT edited automatically.
-  // This prevents background refreshes from replacing a posted embed.
-  // Use the Refresh button for a deliberate manual update.
+
+  // Refresh tracked leaderboard messages every minute without deleting/recreating them.
+  setInterval(async()=>{
+    try{
+      await refreshLeaderboardMessages();
+    }catch(error){
+      console.error("Leaderboard auto-refresh cycle failed; will retry in 60 seconds:",error);
+    }
+  },60000);
+
+  console.log("Leaderboard auto-refresh enabled: every 60 seconds.");
   console.log("Attendance system startup completed.");
 });
 
