@@ -1134,32 +1134,45 @@ async function getRegisteredKickUsers() {
   return users.sort((a, b) => String(a.username).localeCompare(String(b.username), "en", { sensitivity: "base" }));
 }
 
-function buildRegisteredUsersEmbed(users) {
+function buildRegisteredUsersEmbeds(users) {
   const lines = users.map((user, index) =>
     (index + 1) + ". <@" + user.discordId + "> — **" + safeLogText(user.username, 40) + "**"
   );
-  const maxDescriptionLength = 4000;
-  let description = lines.join("\n");
-  if (!description) {
-    description = "مفيش أي حسابات Kick متسجلة ومربوطة بحسابات Discord لسه.";
-  } else if (description.length > maxDescriptionLength) {
-    let visible = [];
-    let used = 0;
-    for (const line of lines) {
-      const nextLength = used + (visible.length ? 1 : 0) + line.length;
-      if (nextLength > maxDescriptionLength - 100) break;
-      visible.push(line);
-      used = nextLength;
-    }
-    const remaining = users.length - visible.length;
-    description = visible.join("\n") + "\n\n... وفيه " + remaining + " حساب إضافي.";
+  if (!lines.length) {
+    return [new EmbedBuilder()
+      .setColor(0x2ecc71)
+      .setTitle("👥 Registered Kick Users")
+      .setDescription("مفيش أي حسابات Kick متسجلة ومربوطة بحسابات Discord لسه.")
+      .setFooter({ text: "Total linked accounts: 0" })
+      .setTimestamp()];
   }
-  return new EmbedBuilder()
-    .setColor(0x2ecc71)
-    .setTitle("👥 Registered Kick Users")
-    .setDescription(description)
-    .setFooter({ text: "Total linked accounts: " + users.length })
-    .setTimestamp();
+
+  // Discord allows up to 10 embeds per message. Split the full list across
+  // embeds instead of silently hiding users after the first 4,000 characters.
+  const chunks = [];
+  let current = [];
+  let currentLength = 0;
+  for (const line of lines) {
+    const addedLength = line.length + (current.length ? 1 : 0);
+    if (currentLength + addedLength > 3900 && current.length) {
+      chunks.push(current);
+      current = [];
+      currentLength = 0;
+    }
+    current.push(line);
+    currentLength += line.length + (current.length > 1 ? 1 : 0);
+  }
+  if (current.length) chunks.push(current);
+
+  return chunks.slice(0, 10).map((chunk, index) => {
+    const embed = new EmbedBuilder()
+      .setColor(0x2ecc71)
+      .setTitle(index === 0 ? "👥 Registered Kick Users" : "👥 Registered Kick Users (continued)")
+      .setDescription(chunk.join("\n"))
+      .setFooter({ text: "Total linked accounts: " + users.length + " • Part " + (index + 1) + "/" + Math.min(chunks.length, 10) })
+      .setTimestamp();
+    return embed;
+  });
 }
 
 
@@ -1337,10 +1350,16 @@ client.on(Events.InteractionCreate, async interaction => {
     try {
       await interaction.deferReply({ ephemeral: true });
       const users = await getRegisteredKickUsers();
+      const embeds = buildRegisteredUsersEmbeds(users);
       await interaction.editReply({
-        embeds: [buildRegisteredUsersEmbed(users)],
+        embeds,
         components: [],
         allowedMentions: { parse: [] }
+      });
+      console.log("Users command sent full list without pagination buttons:", {
+        count: users.length,
+        embeds: embeds.length,
+        components: 0
       });
     } catch (error) {
       console.error("Registered users command failed:", error);
