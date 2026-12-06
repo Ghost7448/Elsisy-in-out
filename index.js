@@ -39,6 +39,7 @@ const MODERATION_LOG_CHANNEL_ID = process.env.MODERATION_LOG_CHANNEL_ID || "";
 // Separate destinations for each moderation action; legacy channel remains a fallback.
 const BAN_LOG_CHANNEL_ID = process.env.BAN_LOG_CHANNEL_ID || MODERATION_LOG_CHANNEL_ID;
 const TIMEOUT_LOG_CHANNEL_ID = process.env.TIMEOUT_LOG_CHANNEL_ID || MODERATION_LOG_CHANNEL_ID;
+const STREAM_REPORT_CHANNEL_ID = process.env.STREAM_REPORT_CHANNEL_ID || "";
 const REQUIRED_COMMAND_ROLE_ID = "1529144144096919623";
 const KICK_WEBHOOK_PATH = process.env.KICK_WEBHOOK_PATH || "/kick/webhook";
 // Check Kick live status every 5 seconds by default.
@@ -71,6 +72,8 @@ let kickLive = false;
 let kickStatusKnown = false;
 let kickCheckPromise = null;
 let kickBroadcasterUserId = null;
+let currentLiveStreamData = null;
+let streamFinalizationPromise = null;
 
 // ================= KICK API =================
 
@@ -160,8 +163,10 @@ async function fetchKickLiveStatus() {
     "https://api.kick.com/public/v1/users/livestreams?user_id=" +
     encodeURIComponent(String(kickBroadcasterUserId));
   const liveResult = await kickApiRequest(liveUrl);
-  if (!kickEventsSubscribed) { try { await ensureKickEventSubscriptions(); } catch (error) { console.error("Could not subscribe to Kick moderation/chat webhooks:", error.message); } }
-  return Array.isArray(liveResult.data) && liveResult.data.length > 0;
+  const liveStream = Array.isArray(liveResult.data) && liveResult.data.length ? liveResult.data[0] : null;
+  currentLiveStreamData = liveStream;
+  if (!kickEventsSubscribed) { try { await ensureKickEventSubscriptions(); } catch (error) { console.error("Could not subscribe to Kick moderation/chat/stream webhooks:", error.message); } }
+  return Boolean(liveStream);
 }
 
 // ================= KICK WEBHOOKS / MODERATION LOGS =================
@@ -299,6 +304,12 @@ async function sendModerationActionLog(payload, eventMessageId) {
     if (countEventKey) await db.set(countEventKey, true);
   }
   if (userId) {
+    const activeStream = await db.get("activeStreamSession").catch(() => null);
+    if (activeStream && new Date(createdAt).getTime() >= new Date(activeStream.startedAt).getTime()) {
+      if (type === "ban") activeStream.banCount = (Number(activeStream.banCount) || 0) + 1;
+      else activeStream.timeoutCount = (Number(activeStream.timeoutCount) || 0) + 1;
+      await db.set("activeStreamSession", activeStream);
+    }
     const receivedKey = "moderationReceivedStats_" + userId;
     const received = await db.get(receivedKey).catch(() => null) || { ban: 0, timeout: 0 };
     received[type] = (Number(received[type]) || 0) + 1;
@@ -341,6 +352,16 @@ async function processKickWebhook(req, rawBody) {
     }
   } else if (eventType === "moderation.banned") {
     await sendModerationActionLog(payload, eventId);
+  } else if (eventType === "livestream.status.updated") {
+    if (payload.is_live) {
+      await ensureStreamSession({
+        started_at: payload.started_at,
+        title: payload.title,
+        viewer_count: currentLiveStreamData?.viewer_count ?? null
+      });
+    } else {
+      await finishStreamSession(payload.ended_at || new Date().toISOString());
+    }
   }
   if (eventId) await db.set("kickWebhookSeen_" + eventId, true);
   return { processed: true, eventType };
@@ -373,12 +394,136 @@ async function ensureKickEventSubscriptions() {
   const response = await fetch("https://api.kick.com/public/v1/events/subscriptions", {
     method: "POST",
     headers: { Authorization: "Bearer " + token, "Content-Type": "application/json", Accept: "application/json" },
-    body: JSON.stringify({ broadcaster_user_id: Number(kickBroadcasterUserId), events: [{ name: "chat.message.sent", version: 1 }, { name: "moderation.banned", version: 1 }], method: "webhook" })
+    body: JSON.stringify({ broadcaster_user_id: Number(kickBroadcasterUserId), events: [{ name: "chat.message.sent", version: 1 }, { name: "moderation.banned", version: 1 }, { name: "livestream.status.updated", version: 1 }], method: "webhook" })
   });
   const result = await response.json().catch(() => ({}));
   if (!response.ok) throw new Error("Kick event subscription failed (" + response.status + "): " + (result.message || result.error || JSON.stringify(result)));
   kickEventsSubscribed = true;
-  console.log("Kick webhook subscriptions active: chat.message.sent, moderation.banned.");
+  console.log("Kick webhook subscriptions active: chat.message.sent, moderation.banned, livestream.status.updated.");
+}
+
+
+async function ensureStreamSession(stream) {
+  if (!stream) return null;
+  const startedAt = stream.started_at || new Date().toISOString();
+  const streamId = String(stream.id || startedAt);
+  const existing = await db.get("activeStreamSession").catch(() => null);
+  if (existing && String(existing.streamId) === streamId) {
+    await updateStreamViewerSnapshot(stream);
+    return existing;
+  }
+  // If a previous session was left open after a restart, close it before opening another.
+  if (existing) await finishStreamSession(startedAt);
+
+  const all = await db.all();
+  const registeredIds = all
+    .filter(item => item.id.startsWith("kickModeratorUsernameByDiscord_"))
+    .map(item => item.id.slice("kickModeratorUsernameByDiscord_".length));
+  const expected = [];
+  for (const discordId of registeredIds) {
+    expected.push({ discordId, baselineMs: await getMemberWorkMs(discordId) });
+  }
+  const session = {
+    streamId,
+    startedAt,
+    title: String(stream.title || "Kick Stream"),
+    expected,
+    peakViewers: Number(stream.viewer_count) || 0,
+    lastViewers: Number(stream.viewer_count) || 0,
+    banCount: 0,
+    timeoutCount: 0,
+    createdAt: new Date().toISOString()
+  };
+  await db.set("activeStreamSession", session);
+  console.log("Stream attendance session started:", streamId, "expected moderators:", expected.length);
+  return session;
+}
+
+async function updateStreamViewerSnapshot(stream) {
+  if (!stream) return;
+  const session = await db.get("activeStreamSession").catch(() => null);
+  if (!session) return;
+  const viewers = Number(stream.viewer_count);
+  if (Number.isFinite(viewers) && viewers >= 0) {
+    session.lastViewers = viewers;
+    session.peakViewers = Math.max(Number(session.peakViewers) || 0, viewers);
+    await db.set("activeStreamSession", session);
+  }
+}
+
+function buildStreamReportEmbed(session, results, endedAt) {
+  const attended = results.filter(item => item.workedMs > 0);
+  const absent = results.filter(item => item.workedMs <= 0);
+  const formatRows = (items, absentList = false) => {
+    if (!items.length) return "لا يوجد";
+    return items.slice(0, 18).map(item => {
+      if (absentList) return "<@" + item.discordId + "> — غياب رقم **" + item.absenceCount + "** (إجمالي الغياب: " + item.absenceCount + ")";
+      return "<@" + item.discordId + "> — **" + formatWorkDuration(item.workedMs) + "**";
+    }).join("\n") + (items.length > 18 ? "\n... و " + (items.length - 18) + " آخرين" : "");
+  };
+  const duration = Math.max(0, new Date(endedAt).getTime() - new Date(session.startedAt).getTime());
+  return new EmbedBuilder()
+    .setColor(0x8b0000)
+    .setTitle("📊 Stream End Report")
+    .setDescription("**القناة:** [" + safeLogText(KICK_USERNAME, 80) + "](https://kick.com/" + encodeURIComponent(KICK_USERNAME) + ")\n**الستريم:** " + safeLogText(session.title, 180) + "\n**بداية:** <t:" + Math.floor(new Date(session.startedAt).getTime()/1000) + ":f>\n**نهاية:** <t:" + Math.floor(new Date(endedAt).getTime()/1000) + ":f>\n**مدة البث:** " + formatWorkDuration(duration))
+    .addFields(
+      { name: "🟢 حضروا (" + attended.length + ")", value: formatRows(attended), inline: false },
+      { name: "🔴 محضروش (" + absent.length + ")", value: formatRows(absent, true), inline: false },
+      { name: "🔨 Bans أثناء الستريم", value: String(Number(session.banCount) || 0), inline: true },
+      { name: "⏱️ Timeouts أثناء الستريم", value: String(Number(session.timeoutCount) || 0), inline: true },
+      { name: "👀 المشاهدون عند الإغلاق", value: Number.isFinite(Number(session.lastViewers)) ? String(session.lastViewers) : "غير متاح", inline: true },
+      { name: "📈 أعلى عدد مشاهدين مرصود", value: String(Number(session.peakViewers) || 0), inline: true }
+    )
+    .setFooter({ text: "Elsisy • Stream attendance report" })
+    .setTimestamp(new Date(endedAt));
+}
+
+async function finishStreamSession(endedAt = new Date().toISOString()) {
+  if (streamFinalizationPromise) return streamFinalizationPromise;
+  streamFinalizationPromise = (async () => {
+    const session = await db.get("activeStreamSession").catch(() => null);
+    if (!session) return false;
+    const reportKey = "reportedStream_" + String(session.streamId);
+    if (await db.get(reportKey).catch(() => false)) {
+      await db.delete("activeStreamSession").catch(() => {});
+      return false;
+    }
+    if (!STREAM_REPORT_CHANNEL_ID) {
+      console.error("Stream report skipped: set STREAM_REPORT_CHANNEL_ID in Railway.");
+      return false;
+    }
+
+    // Close any active shifts first so the final per-stream durations are persisted.
+    await clockOutEveryone();
+    const results = [];
+    for (const person of session.expected || []) {
+      const totalMs = await getMemberWorkMs(person.discordId);
+      const workedMs = Math.max(0, totalMs - (Number(person.baselineMs) || 0));
+      if (workedMs > 0) {
+        const countKey = "streamAttendanceCount_" + person.discordId;
+        const count = (Number(await db.get(countKey).catch(() => 0)) || 0) + 1;
+        await db.set(countKey, count);
+        results.push({ discordId: person.discordId, workedMs, attendanceCount: count });
+      } else {
+        const countKey = "streamAbsenceCount_" + person.discordId;
+        const count = (Number(await db.get(countKey).catch(() => 0)) || 0) + 1;
+        await db.set(countKey, count);
+        results.push({ discordId: person.discordId, workedMs: 0, absenceCount: count });
+      }
+    }
+
+    const channel = await client.channels.fetch(STREAM_REPORT_CHANNEL_ID);
+    if (!channel || !channel.isTextBased() || !channel.send) {
+      throw new Error("STREAM_REPORT_CHANNEL_ID is inaccessible or not a text channel.");
+    }
+    const embed = buildStreamReportEmbed(session, results, endedAt);
+    await channel.send({ embeds: [embed], allowedMentions: { parse: [] } });
+    await db.set(reportKey, true);
+    await db.delete("activeStreamSession");
+    console.log("Stream end report sent:", session.streamId);
+    return true;
+  })().finally(() => { streamFinalizationPromise = null; });
+  return streamFinalizationPromise;
 }
 
 // ================= ATTENDANCE STATE =================
@@ -674,6 +819,12 @@ async function refreshKickStatus() {
 
       kickStatusKnown = true;
       kickLive = currentLive;
+      if (currentLive) {
+        await ensureStreamSession(currentLiveStreamData);
+        await updateStreamViewerSnapshot(currentLiveStreamData);
+      } else if (previousLive || await db.get("activeStreamSession").catch(() => null)) {
+        await finishStreamSession(new Date().toISOString());
+      }
 
       const wentLive=currentLive&&previousKnown&&!previousLive;
       const changed=!previousKnown||previousLive!==currentLive;
