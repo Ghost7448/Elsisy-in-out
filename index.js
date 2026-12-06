@@ -178,16 +178,16 @@ function escapeRegExp(value) {
 }
 
 function formatMemberMessage(value) {
-  const message = safeLogText(value, 125).replace(/[\\r\\n]+/g, " ").replace(/\\s+/g, " ").trim();
-  const green = "\\u001b[2;32m";
-  const red = "\\u001b[2;31m";
-  const reset = "\\u001b[0m";
+  const message = safeLogText(value, 125).replace(/[\r\n]+/g, " ").replace(/\s+/g, " ").trim();
+  const green = "\u001b[2;32m";
+  const red = "\u001b[2;31m";
+  const reset = "\u001b[0m";
   if (!message) return green + "(رسالة فارغة)" + reset;
 
   const terms = MODERATION_BAD_WORDS.slice().sort((a, b) => b.length - a.length).map(escapeRegExp);
   if (!terms.length) return green + message + reset;
 
-  const matcher = new RegExp("(?<![\\\\p{L}\\\\p{N}])(" + terms.join("|") + ")(?![\\\\p{L}\\\\p{N}])", "giu");
+  const matcher = new RegExp("(?<![\\p{L}\\p{N}])(" + terms.join("|") + ")(?![\\p{L}\\p{N}])", "giu");
   let output = "";
   let cursor = 0;
   for (const match of message.matchAll(matcher)) {
