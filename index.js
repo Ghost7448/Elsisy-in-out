@@ -24,6 +24,7 @@ const crypto = require("node:crypto");
 const DISCORD_TOKEN = process.env.TOKEN || process.env.DISCORD_TOKEN;
 const SHIFT_CHANNEL_ID =
   process.env.SHIFT_CHANNEL_ID || "1503153290928717990";
+const LEADERBOARD_CHANNEL_ID = "1578875696380379136";
 const LIVE_ANNOUNCE_ROLE_ID = "1529144154045808843";
 const LIVE_ANNOUNCE_ROLE_ID_2 = "1552071475643687073";
 
@@ -654,7 +655,6 @@ function isLeaderboardContentUnchanged(currentEmbed, nextEmbed) {
 const LEADERBOARD_STATE_KEY = "leaderboardMessage";
 const leaderboardMessages = new Map();
 const leaderboardRefreshLocks = new Set();
-let leaderboardCommandLock = false;
 
 async function saveLeaderboardTracking(message, page = 0) {
   const state = { messageId: message.id, channelId: message.channelId, page };
@@ -793,7 +793,23 @@ async function restoreLeaderboardMessages() {
   leaderboardMessages.clear();
   await db.delete(LEADERBOARD_STATE_KEY).catch(() => {});
   await pruneOldLeaderboardTracking(null);
-  console.log("No existing leaderboard message could be restored. Waiting for /leaderboard; no message was sent.");
+  // No tracked leaderboard survived: publish one canonical message automatically
+  // in the configured channel. This is the only automatic creation path.
+  const channel = await client.channels.fetch(LEADERBOARD_CHANNEL_ID);
+  if (!channel?.messages?.send || !channel.isTextBased?.()) {
+    throw new Error("Leaderboard destination is not a sendable text channel: " + LEADERBOARD_CHANNEL_ID);
+  }
+  const entries = await getLeaderboardEntries();
+  const message = await channel.send({
+    embeds: [await buildLeaderboardEmbed(entries, 0)],
+    components: [buildLeaderboardButtons(0, entries.length)],
+    allowedMentions: { parse: [] }
+  });
+  await saveLeaderboardTracking(message, 0);
+  await pruneOldLeaderboardTracking(message.id);
+  console.log("Automatically created the canonical leaderboard:", {
+    messageId: message.id, channelId: message.channelId
+  });
 }
 
 async function formatMemberList(userIds) {
@@ -1429,76 +1445,6 @@ client.on(Events.InteractionCreate, async interaction => {
     }
     return;
   }
-  if (interaction.isChatInputCommand() && interaction.commandName === "leaderboard") {
-    if (leaderboardCommandLock) {
-      await interaction.reply({ content: "⏳ فيه طلب Leaderboard بيتنفذ بالفعل، جرّب بعد لحظة.", ephemeral: true }).catch(() => {});
-      return;
-    }
-    leaderboardCommandLock = true;
-    try {
-      const entries = await getLeaderboardEntries();
-      if (!entries.length) {
-        await interaction.reply({ content: "⚠️ مفيش بيانات حضور متاحة حاليًا. أي Leaderboard موجود بالفعل هيفضل زي ما هو.", ephemeral: true });
-        return;
-      }
-      const channel = interaction.channel;
-      if (!channel?.isTextBased?.() || !channel.messages || !channel.send) {
-        await interaction.reply({ content: "❌ مش قادر أوصل لقناة نصية لإرسال الـ Leaderboard.", ephemeral: true });
-        return;
-      }
-
-      let message = null;
-      const tracked = [...leaderboardMessages.entries()][0];
-      if (tracked) {
-        const [trackedId, item] = tracked;
-        try {
-          const trackedChannel = await client.channels.fetch(item.channelId);
-          if (trackedChannel?.id === channel.id && trackedChannel.messages) {
-            message = await trackedChannel.messages.fetch(trackedId);
-          }
-        } catch (error) {
-          if (Number(error.code) !== 10008 && Number(error.code) !== 10003) throw error;
-          console.warn("Existing leaderboard is no longer available; /leaderboard will publish a fresh one because it was explicitly requested.", trackedId);
-        }
-      }
-
-      // If the saved ID is stale, search this channel before considering a new post.
-      // This prevents /leaderboard from creating duplicates when the original message
-      // still exists but the database points at an outdated ID.
-      if (!message) {
-        message = await findRecentLeaderboardMessage(channel);
-        if (message) {
-          console.log("Found existing leaderboard in channel history:", message.id);
-        }
-      }
-
-      const leaderboardPayload = {
-        embeds: [await buildLeaderboardEmbed(entries, 0)],
-        components: [buildLeaderboardButtons(0, entries.length)],
-        allowedMentions: { parse: [] }
-      };
-      if (message) {
-        await message.edit(leaderboardPayload);
-      } else {
-        message = await channel.send(leaderboardPayload);
-      }
-
-      await saveLeaderboardTracking(message, 0);
-      await pruneOldLeaderboardTracking(message.id);
-      const success = { content: "✅ تم إرسال الـ Leaderboard بنجاح.", ephemeral: true };
-      if (interaction.deferred || interaction.replied) await interaction.followUp(success);
-      else await interaction.reply(success);
-      console.log("Leaderboard command completed using one canonical message:", { messageId: message.id, channelId: message.channelId });
-    } catch (error) {
-      console.error("Leaderboard command failed:", error);
-      const errorReply = { content: "❌ حصل خطأ أثناء إرسال أو تحديث الـ Leaderboard.", ephemeral: true };
-      if (interaction.replied || interaction.deferred) await interaction.followUp(errorReply).catch(() => {});
-      else await interaction.reply(errorReply).catch(() => {});
-    } finally {
-      leaderboardCommandLock = false;
-    }
-    return;
-  }
   if (interaction.isButton() && (interaction.customId.startsWith("registered_users_prev:") || interaction.customId.startsWith("registered_users_next:"))) {
     const roles = interaction.member?.roles;
     const hasCommandRole = interaction.inGuild() && (
@@ -1779,7 +1725,6 @@ client.on(Events.InteractionCreate, async interaction => {
 
 async function registerLeaderboardCommand(){
   const commands = [
-    new SlashCommandBuilder().setName("leaderboard").setDescription("View staff attendance hours and rankings"),
     new SlashCommandBuilder().setName("users").setDescription("List all Discord users linked to Kick accounts"),
     new SlashCommandBuilder().setName("total").setDescription("Total moderation statistics").addSubcommand(sub => sub.setName("action").setDescription("Show total bans and timeouts for all Kick moderators")),
     new SlashCommandBuilder().setName("register").setDescription("Post the Kick moderator registration panel"),
@@ -1791,6 +1736,8 @@ async function registerLeaderboardCommand(){
   for(const guild of client.guilds.cache.values()){
     try {
       const existing = await guild.commands.fetch();
+      const obsoleteLeaderboardCommand = existing.find(item => item.name === "leaderboard");
+      if (obsoleteLeaderboardCommand) await obsoleteLeaderboardCommand.delete();
       for (const command of commands) {
         const old = existing.find(item => item.name === command.name);
         if (old) await old.edit(command);
@@ -1817,8 +1764,7 @@ client.once(Events.ClientReady, async readyClient => {
 
   startKickWebhookServer();
 
-  // Restore the canonical leaderboard before registering commands or starting
-  // timers, so an early /leaderboard invocation cannot publish a duplicate.
+  // Restore the single canonical leaderboard before starting timers.
   try {
     await restoreLeaderboardMessages();
   } catch (error) {
