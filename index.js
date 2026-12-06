@@ -284,7 +284,7 @@ function buildAttendanceEmbed(lists) {
     .setTitle("📋 Staff Attendance")
     .setDescription(
       statusText + "\n" +
-      "القناة: https://kick.com/" + KICK_USERNAME
+      "القناة: [" + KICK_USERNAME + "](https://kick.com/" + KICK_USERNAME + ")"
     )
     .addFields(
       {
