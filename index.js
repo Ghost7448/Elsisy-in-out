@@ -800,16 +800,25 @@ async function restoreLeaderboardMessages() {
     throw new Error("Leaderboard destination is not a sendable text channel: " + LEADERBOARD_CHANNEL_ID);
   }
   const entries = await getLeaderboardEntries();
-  const message = await channel.send({
+  // If tracking was lost but the bot's leaderboard still exists in this channel,
+  // adopt and edit it instead of posting a duplicate.
+  let message = await findRecentLeaderboardMessage(channel);
+  const payload = {
     embeds: [await buildLeaderboardEmbed(entries, 0)],
     components: [buildLeaderboardButtons(0, entries.length)],
     allowedMentions: { parse: [] }
-  });
+  };
+  if (message) {
+    await message.edit(payload);
+    console.log("Adopted existing leaderboard in configured channel:", message.id);
+  } else {
+    message = await channel.send(payload);
+    console.log("Automatically created the canonical leaderboard:", {
+      messageId: message.id, channelId: message.channelId
+    });
+  }
   await saveLeaderboardTracking(message, 0);
   await pruneOldLeaderboardTracking(message.id);
-  console.log("Automatically created the canonical leaderboard:", {
-    messageId: message.id, channelId: message.channelId
-  });
 }
 
 async function formatMemberList(userIds) {
