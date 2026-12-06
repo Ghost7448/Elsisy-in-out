@@ -497,8 +497,7 @@ async function buildStreamReportEmbed(session, results, endedAt) {
       const entered = attendance.firstClockInAt ? " • دخل <t:" + Math.floor(attendance.firstClockInAt / 1000) + ":t>" : "";
       const exited = attendance.lastClockOutAt ? " • خرج <t:" + Math.floor(attendance.lastClockOutAt / 1000) + ":t>" : "";
       return member + (item.isVacation ? " 🌴 **إجازة**" : "") + " — **" + formatWorkDuration(item.workedMs) + "** (حضر " + item.attendanceCount + " ستريم)" + entered + exited;
-    }));
-    return rows.join("\n") + (items.length > 18 ? "\n... و " + (items.length - 18) + " آخرين" : "");
+    }));    return rows.join("\n") + (items.length > 18 ? "\n... و " + (items.length - 18) + " آخرين" : "");
   };
   const duration = Math.max(0, new Date(endedAt).getTime() - new Date(session.startedAt).getTime());
   return new EmbedBuilder()
@@ -725,6 +724,15 @@ async function refreshLeaderboardMessages() {
   }
 }
 
+async function findRecentLeaderboardMessage(channel, limit = 100) {
+  if (!channel?.messages || !client.user) return null;
+  const recent = await channel.messages.fetch({ limit: Math.min(100, Math.max(1, limit)) });
+  return recent.find(message =>
+    message.author?.id === client.user.id &&
+    message.embeds?.some(embed => embed.title === "🏆 Staff Attendance Leaderboard")
+  ) || null;
+}
+
 async function restoreLeaderboardMessages() {
   const all = await db.all();
   const legacy = all
@@ -751,10 +759,23 @@ async function restoreLeaderboardMessages() {
 
   // Prefer the canonical message saved by the latest /leaderboard command.
   for (const item of candidates) {
+    let channel = null;
     try {
-      const channel = await client.channels.fetch(item.channelId);
+      channel = await client.channels.fetch(item.channelId);
       if (!channel?.messages) throw new Error("Saved leaderboard channel is unavailable.");
-      const message = await channel.messages.fetch(item.messageId);
+      let message;
+      try {
+        message = await channel.messages.fetch(item.messageId);
+      } catch (fetchError) {
+        if (Number(fetchError.code) !== 10008) throw fetchError;
+        // The stored ID may be stale while the actual leaderboard still exists.
+        // Search recent history in the same channel before discarding its tracking.
+        message = await findRecentLeaderboardMessage(channel);
+        if (!message) throw fetchError;
+        console.log("Recovered leaderboard by scanning channel history:", {
+          oldMessageId: item.messageId, recoveredMessageId: message.id, channelId: channel.id
+        });
+      }
       await saveLeaderboardTracking(message, item.page);
       await pruneOldLeaderboardTracking(message.id);
       console.log("Restored the single active leaderboard:", message.id);
@@ -997,8 +1018,7 @@ function formatWorkDuration(ms) {
   const seconds = Math.floor(Math.max(0, ms) / 1000);
   const days = Math.floor(seconds / 86400), hours = Math.floor((seconds % 86400) / 3600), minutes = Math.floor((seconds % 3600) / 60);
   return [days ? days + " يوم" : "", hours ? hours + " ساعة" : "", minutes ? minutes + " دقيقة" : ""].filter(Boolean).join(" ") || "أقل من دقيقة";
-}
-async function handleStaffCommand(interaction) {
+}async function handleStaffCommand(interaction) {
   const name = interaction.commandName;
   if (!["modstats", "time", "addtime", "removetime"].includes(name)) return false;
   const member = interaction.options.getUser("member", true);
@@ -1442,20 +1462,25 @@ client.on(Events.InteractionCreate, async interaction => {
         }
       }
 
-      // If the canonical message still exists in this channel, edit it. Otherwise this
-      // explicit slash command creates the initial message; automatic refresh never does.
+      // If the saved ID is stale, search this channel before considering a new post.
+      // This prevents /leaderboard from creating duplicates when the original message
+      // still exists but the database points at an outdated ID.
+      if (!message) {
+        message = await findRecentLeaderboardMessage(channel);
+        if (message) {
+          console.log("Found existing leaderboard in channel history:", message.id);
+        }
+      }
+
+      const leaderboardPayload = {
+        embeds: [await buildLeaderboardEmbed(entries, 0)],
+        components: [buildLeaderboardButtons(0, entries.length)],
+        allowedMentions: { parse: [] }
+      };
       if (message) {
-        await message.edit({
-          embeds: [await buildLeaderboardEmbed(entries, 0)],
-          components: [buildLeaderboardButtons(0, entries.length)],
-          allowedMentions: { parse: [] }
-        });
+        await message.edit(leaderboardPayload);
       } else {
-        message = await channel.send({
-          embeds: [await buildLeaderboardEmbed(entries, 0)],
-          components: [buildLeaderboardButtons(0, entries.length)],
-          allowedMentions: { parse: [] }
-        });
+        message = await channel.send(leaderboardPayload);
       }
 
       await saveLeaderboardTracking(message, 0);
@@ -1497,8 +1522,7 @@ client.on(Events.InteractionCreate, async interaction => {
         allowedMentions: { parse: [] }
       });
     } catch (error) {
-      console.error("Registered users pagination failed:", error);
-      await interaction.reply({ content: "❌ مقدرتش أحدث قائمة الحسابات.", ephemeral: true }).catch(() => {});
+      console.error("Registered users pagination failed:", error);      await interaction.reply({ content: "❌ مقدرتش أحدث قائمة الحسابات.", ephemeral: true }).catch(() => {});
     }
     return;
   }
@@ -1556,8 +1580,34 @@ client.on(Events.InteractionCreate, async interaction => {
       });
 
       if (Number(error.code) === 10008) {
+        // A stale button can remain in a cached/client view after its message is gone.
+        // Try to locate the canonical leaderboard in this same channel and edit that
+        // existing message; never create a replacement from a button interaction.
+        let recovered = null;
+        try {
+          recovered = await findRecentLeaderboardMessage(interaction.channel);
+          if (recovered && recovered.id !== messageId) {
+            const entries = await getLeaderboardEntries();
+            const pages = Math.max(1, Math.ceil(entries.length / 10));
+            const safePage = Math.min(Math.max(0, currentPage + (action === "leaderboard_next" ? 1 : -1)), pages - 1);
+            await recovered.edit({
+              embeds: [await buildLeaderboardEmbed(entries, safePage)],
+              components: [buildLeaderboardButtons(safePage, entries.length)],
+              allowedMentions: { parse: [] }
+            });
+            await saveLeaderboardTracking(recovered, safePage);
+            await pruneOldLeaderboardTracking(recovered.id);
+            await interaction.followUp({
+              content: "✅ لقيت رسالة الـ Leaderboard الحالية وحدّثتها. استخدم أزرار الرسالة الحالية بعد كده.",
+              ephemeral: true
+            }).catch(() => {});
+            return;
+          }
+        } catch (recoveryError) {
+          console.error("Leaderboard recovery after stale button failed:", recoveryError.message);
+        }
         await interaction.followUp({
-          content: "⚠️ رسالة الـ Leaderboard نفسها مش موجودة على Discord، مقدرتش أعدّلها ومبعتش رسالة بديلة.",
+          content: "⚠️ الرسالة المرتبطة بالزر مش موجودة، ومفيش رسالة Leaderboard تانية موجودة في نفس القناة أقدر أعدّلها. استخدم /leaderboard مرة واحدة لإنشاء الرسالة الأساسية، وبعدها استخدم أزرارها.",
           ephemeral: true
         }).catch(() => {});
       } else if (interaction.deferred || interaction.replied) {
