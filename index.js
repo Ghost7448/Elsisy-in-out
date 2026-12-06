@@ -839,15 +839,15 @@ async function buildTotalActionEmbed() {
       : safeLogText(item.stats.moderatorUsername || ("Kick ID " + item.kickId), 80);
     return (index + 1) + ". " + label + " — 🔨 **" + (Number(item.stats.ban) || 0) + "** Bans | ⏱️ **" + (Number(item.stats.timeout) || 0) + "** Timeouts";
   });
-  const description = rows.length ? rows.slice(0, 35).join("\\n") : "لسه مفيش عقوبات مسجلة.";
+  const description = rows.length ? rows.slice(0, 35).join("\n") : "لسه مفيش عقوبات مسجلة.";
   return new EmbedBuilder()
     .setColor(0x8b0000)
     .setTitle("📊 Total Moderation Actions")
+    .setDescription(description.slice(0, 4000))
     .addFields(
       { name: "إجمالي الـ Bans", value: String(totalBans), inline: true },
       { name: "إجمالي الـ Timeouts", value: String(totalTimeouts), inline: true },
-      { name: "إجمالي العقوبات", value: String(totalBans + totalTimeouts), inline: true },
-      { name: "إحصائيات المودز", value: description.slice(0, 4000), inline: false }
+      { name: "إجمالي العقوبات", value: String(totalBans + totalTimeouts), inline: true }
     )
     .setFooter({ text: "Auto update every 60 seconds" })
     .setTimestamp();
@@ -946,7 +946,7 @@ client.on(Events.InteractionCreate, async interaction => {
     catch (error) { console.error("Registration panel failed:", error); await interaction.reply({ content: "❌ مقدرتش أنشئ رسالة التسجيل.", ephemeral: true }).catch(() => {}); }
     return;
   }
-  if (interaction.isChatInputCommand() && interaction.commandName === "totalaction") {
+  if (interaction.isChatInputCommand() && (interaction.commandName === "totalaction" || (interaction.commandName === "total" && interaction.options.getSubcommand() === "action"))) {
     try {
       await interaction.deferReply();
       const embed = await buildTotalActionEmbed();
@@ -1229,7 +1229,7 @@ client.on(Events.InteractionCreate, async interaction => {
 async function registerLeaderboardCommand(){
   const commands = [
     new SlashCommandBuilder().setName("leaderboard").setDescription("View staff attendance hours and rankings"),
-    new SlashCommandBuilder().setName("totalaction").setDescription("Show total bans and timeouts for all Kick moderators"),
+    new SlashCommandBuilder().setName("total").setDescription("Total moderation statistics").addSubcommand(sub => sub.setName("action").setDescription("Show total bans and timeouts for all Kick moderators")),
     new SlashCommandBuilder().setName("register").setDescription("Post the Kick moderator registration panel"),
     new SlashCommandBuilder().setName("modstats").setDescription("View a member's moderation statistics").addUserOption(o => o.setName("member").setDescription("Member to inspect").setRequired(true)),
     new SlashCommandBuilder().setName("time").setDescription("View a member's total work time").addUserOption(o => o.setName("member").setDescription("Member to inspect").setRequired(true)),
