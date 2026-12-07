@@ -1051,14 +1051,14 @@ function formatWorkDuration(ms) {
       await interaction.reply({ content: "❌ العدد لازم يكون من 1 إلى 10000.", ephemeral: true });
       return true;
     }
+    await interaction.deferReply({ ephemeral: true });
     const key = "streamAbsenceCount_" + userId;
     const current = Math.max(0, Number(await db.get(key)) || 0);
     const next = name === "addabsence" ? current + amount : Math.max(0, current - amount);
     await db.set(key, next);
-    await interaction.reply({
+    await interaction.editReply({
       content: (name === "addabsence" ? "✅ تمت إضافة " + amount + " غياب للعضو " : "✅ تم خصم " + amount + " غياب من العضو ") +
         await formatDiscordMemberLabel(userId) + ".\n**الغياب قبل التعديل:** " + current + "\n**الغياب بعد التعديل:** " + next,
-      ephemeral: true,
       allowedMentions: { parse: [] }
     });
     console.log("Manual absence adjustment:", { moderatorId: interaction.user.id, memberId: userId, action: name, amount, previous: current, next });
