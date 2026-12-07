@@ -548,6 +548,10 @@ async function finishStreamSession(endedAt = new Date().toISOString()) {
         const count = (Number(await db.get(countKey).catch(() => 0)) || 0) + 1;
         await db.set(countKey, count);
         results.push({ discordId: person.discordId, workedMs, attendanceCount: count, attendance: session.attendance?.[person.discordId] || {}, isVacation });
+      } else if (isVacation) {
+        // Members on vacation must appear in the vacation section and must
+        // never increase their absence count for this stream.
+        results.push({ discordId: person.discordId, workedMs: 0, isVacation: true });
       } else {
         const countKey = "streamAbsenceCount_" + person.discordId;
         const count = (Number(await db.get(countKey).catch(() => 0)) || 0) + 1;
