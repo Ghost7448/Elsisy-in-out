@@ -1054,7 +1054,25 @@ function formatWorkDuration(ms) {
     await interaction.deferReply({ ephemeral: true });
     const key = "streamAbsenceCount_" + userId;
     const current = Math.max(0, Number(await db.get(key)) || 0);
-    const next = name === "addabsence" ? current + amount : Math.max(0, current - amount);
+
+    // Do not silently accept a deduction when the member has no absences,
+    // or when the requested amount is greater than their current balance.
+    if (name === "removeabsence" && current === 0) {
+      await interaction.editReply({
+        content: "⚠️ العضو " + await formatDiscordMemberLabel(userId) + " معندوش غيابات حاليًا، مفيش حاجة تتخصم.",
+        allowedMentions: { parse: [] }
+      });
+      return true;
+    }
+    if (name === "removeabsence" && amount > current) {
+      await interaction.editReply({
+        content: "⚠️ العضو " + await formatDiscordMemberLabel(userId) + " عنده **" + current + "** غياب بس، ومينفعش تخصم **" + amount + "**. مفيش أي تعديل اتعمل.",
+        allowedMentions: { parse: [] }
+      });
+      return true;
+    }
+
+    const next = name === "addabsence" ? current + amount : current - amount;
     await db.set(key, next);
     await interaction.editReply({
       content: (name === "addabsence" ? "✅ تمت إضافة " + amount + " غياب للعضو " : "✅ تم خصم " + amount + " غياب من العضو ") +
