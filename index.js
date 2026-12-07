@@ -1005,7 +1005,7 @@ function formatWorkDuration(ms) {
   return [days ? days + " يوم" : "", hours ? hours + " ساعة" : "", minutes ? minutes + " دقيقة" : ""].filter(Boolean).join(" ") || "أقل من دقيقة";
 }async function handleStaffCommand(interaction) {
   const name = interaction.commandName;
-  if (!["modstats", "time", "addtime", "removetime"].includes(name)) return false;
+  if (!["modstats", "time", "addtime", "removetime", "absence", "addabsence", "removeabsence"].includes(name)) return false;
   const member = interaction.options.getUser("member", true);
   const userId = member.id;
   if (name === "modstats") {
@@ -1031,6 +1031,37 @@ function formatWorkDuration(ms) {
     const embed = new EmbedBuilder().setColor(0x8b0000).setTitle("⏱️ Staff Work Time")
       .setDescription("**العضو:** " + await formatDiscordMemberLabel(userId) + "\n**إجمالي الوقت:** " + formatWorkDuration(ms));
     await interaction.editReply({ embeds: [embed] });
+    return true;
+  }
+  if (name === "absence") {
+    await interaction.deferReply({ ephemeral: true });
+    const count = Math.max(0, Number(await db.get("streamAbsenceCount_" + userId)) || 0);
+    const embed = new EmbedBuilder().setColor(0x8b0000).setTitle("📋 سجل غيابات العضو")
+      .setDescription("**العضو:** " + await formatDiscordMemberLabel(userId) + "\n**إجمالي مرات الغياب:** **" + count + "**");
+    await interaction.editReply({ embeds: [embed] });
+    return true;
+  }
+  if (name === "addabsence" || name === "removeabsence") {
+    if (!interaction.memberPermissions?.has(PermissionFlagsBits.ManageGuild)) {
+      await interaction.reply({ content: "❌ الأمر ده محتاج صلاحية Manage Server.", ephemeral: true });
+      return true;
+    }
+    const amount = interaction.options.getInteger("amount", true);
+    if (!Number.isInteger(amount) || amount < 1 || amount > 10000) {
+      await interaction.reply({ content: "❌ العدد لازم يكون من 1 إلى 10000.", ephemeral: true });
+      return true;
+    }
+    const key = "streamAbsenceCount_" + userId;
+    const current = Math.max(0, Number(await db.get(key)) || 0);
+    const next = name === "addabsence" ? current + amount : Math.max(0, current - amount);
+    await db.set(key, next);
+    await interaction.reply({
+      content: (name === "addabsence" ? "✅ تمت إضافة " + amount + " غياب للعضو " : "✅ تم خصم " + amount + " غياب من العضو ") +
+        await formatDiscordMemberLabel(userId) + ".\n**الغياب قبل التعديل:** " + current + "\n**الغياب بعد التعديل:** " + next,
+      ephemeral: true,
+      allowedMentions: { parse: [] }
+    });
+    console.log("Manual absence adjustment:", { moderatorId: interaction.user.id, memberId: userId, action: name, amount, previous: current, next });
     return true;
   }
   if (!interaction.memberPermissions?.has(PermissionFlagsBits.ManageGuild)) {
@@ -1619,7 +1650,10 @@ async function registerLeaderboardCommand(){
     new SlashCommandBuilder().setName("modstats").setDescription("View a member's moderation statistics").addUserOption(o => o.setName("member").setDescription("Member to inspect").setRequired(true)),
     new SlashCommandBuilder().setName("time").setDescription("View a member's total work time").addUserOption(o => o.setName("member").setDescription("Member to inspect").setRequired(true)),
     new SlashCommandBuilder().setName("addtime").setDescription("Add work time to a member (Manage Server)").addUserOption(o => o.setName("member").setDescription("Member").setRequired(true)).addStringOption(o => o.setName("duration").setDescription("Examples: 30m, 2h, 1d12h").setRequired(true)),
-    new SlashCommandBuilder().setName("removetime").setDescription("Remove work time from a member (Manage Server)").addUserOption(o => o.setName("member").setDescription("Member").setRequired(true)).addStringOption(o => o.setName("duration").setDescription("Examples: 30m, 2h, 1d12h").setRequired(true))
+    new SlashCommandBuilder().setName("removetime").setDescription("Remove work time from a member (Manage Server)").addUserOption(o => o.setName("member").setDescription("Member").setRequired(true)).addStringOption(o => o.setName("duration").setDescription("Examples: 30m, 2h, 1d12h").setRequired(true)),
+    new SlashCommandBuilder().setName("absence").setDescription("View a member's stream absence count").addUserOption(o => o.setName("member").setDescription("Member").setRequired(true)),
+    new SlashCommandBuilder().setName("addabsence").setDescription("Add absences to a member (Manage Server)").addUserOption(o => o.setName("member").setDescription("Member").setRequired(true)).addIntegerOption(o => o.setName("amount").setDescription("Number of absences to add").setMinValue(1).setMaxValue(10000).setRequired(true)),
+    new SlashCommandBuilder().setName("removeabsence").setDescription("Remove absences from a member (Manage Server)").addUserOption(o => o.setName("member").setDescription("Member").setRequired(true)).addIntegerOption(o => o.setName("amount").setDescription("Number of absences to remove").setMinValue(1).setMaxValue(10000).setRequired(true))
   ].map(command => command.toJSON());
   for(const guild of client.guilds.cache.values()){
     try {
