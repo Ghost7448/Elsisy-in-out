@@ -497,7 +497,8 @@ async function buildStreamReportEmbed(session, results, endedAt) {
       const attendance = item.attendance || {};
       const entered = attendance.firstClockInAt ? " • دخل <t:" + Math.floor(attendance.firstClockInAt / 1000) + ":t>" : "";
       const exited = attendance.lastClockOutAt ? " • خرج <t:" + Math.floor(attendance.lastClockOutAt / 1000) + ":t>" : "";
-      return member + (item.isVacation ? " 🌴 **إجازة**" : "") + " — **" + formatWorkDuration(item.workedMs) + "** (حضر " + item.attendanceCount + " ستريم)" + entered + exited;
+      const attendanceCount = Math.max(0, Number(item.attendanceCount ?? await db.get("streamAttendanceCount_" + item.discordId).catch(() => 0)) || 0);
+      return member + (item.isVacation ? " 🌴 **إجازة**" : "") + " — **" + formatWorkDuration(item.workedMs) + "** (حضر " + attendanceCount + " ستريم)" + entered + exited;
     }));    return rows.join("\n") + (items.length > 18 ? "\n... و " + (items.length - 18) + " آخرين" : "");
   };
   const duration = Math.max(0, new Date(endedAt).getTime() - new Date(session.startedAt).getTime());
@@ -1005,7 +1006,35 @@ function formatWorkDuration(ms) {
   return [days ? days + " يوم" : "", hours ? hours + " ساعة" : "", minutes ? minutes + " دقيقة" : ""].filter(Boolean).join(" ") || "أقل من دقيقة";
 }async function handleStaffCommand(interaction) {
   const name = interaction.commandName;
-  if (!["modstats", "time", "addtime", "removetime", "absence", "addabsence", "removeabsence"].includes(name)) return false;
+  if (!["modstats", "time", "addtime", "removetime", "absence", "absences", "addabsence", "removeabsence"].includes(name)) return false;
+  if (name === "absences") {
+    await interaction.deferReply({ ephemeral: true });
+    const records = (await db.all())
+      .filter(item => item.id.startsWith("streamAbsenceCount_"))
+      .map(item => ({ userId: item.id.slice("streamAbsenceCount_".length), count: Math.max(0, Number(item.value) || 0) }))
+      .filter(item => item.count > 0)
+      .sort((a, b) => b.count - a.count || a.userId.localeCompare(b.userId));
+    if (!records.length) {
+      await interaction.editReply("✅ مفيش أي أعضاء مسجل عليهم غيابات حاليًا.");
+      return true;
+    }
+    const lines = await Promise.all(records.map(async (item, index) =>
+      "**" + (index + 1) + ".** " + await formatDiscordMemberLabel(item.userId) + " — **" + item.count + "** غياب"
+    ));
+    const embeds = [];
+    for (let offset = 0; offset < lines.length; offset += 25) {
+      embeds.push(new EmbedBuilder()
+        .setColor(0x8b0000)
+        .setTitle("📋 جميع الأعضاء المسجل عليهم غيابات")
+        .setDescription(lines.slice(offset, offset + 25).join("\n"))
+        .setFooter({ text: "إجمالي الأعضاء: " + records.length + " • الصفحة " + (Math.floor(offset / 25) + 1) + "/" + Math.ceil(lines.length / 25) }));
+    }
+    await interaction.editReply({ embeds: embeds.slice(0, 10), allowedMentions: { parse: [] } });
+    for (let offset = 10; offset < embeds.length; offset += 10) {
+      await interaction.followUp({ embeds: embeds.slice(offset, offset + 10), ephemeral: true, allowedMentions: { parse: [] } });
+    }
+    return true;
+  }
   const member = interaction.options.getUser("member", true);
   const userId = member.id;
   if (name === "modstats") {
@@ -1498,7 +1527,7 @@ client.on(Events.InteractionCreate, async interaction => {
     await interaction.showModal(modal);
     return;
   }
-  if (interaction.isChatInputCommand() && ["modstats", "time", "addtime", "removetime", "absence", "addabsence", "removeabsence"].includes(interaction.commandName)) {
+  if (interaction.isChatInputCommand() && ["modstats", "time", "addtime", "removetime", "absence", "absences", "addabsence", "removeabsence"].includes(interaction.commandName)) {
     try { await handleStaffCommand(interaction); }
     catch (error) {
       console.error("Staff command failed:", error);
@@ -1670,6 +1699,7 @@ async function registerLeaderboardCommand(){
     new SlashCommandBuilder().setName("addtime").setDescription("Add work time to a member (Manage Server)").addUserOption(o => o.setName("member").setDescription("Member").setRequired(true)).addStringOption(o => o.setName("duration").setDescription("Examples: 30m, 2h, 1d12h").setRequired(true)),
     new SlashCommandBuilder().setName("removetime").setDescription("Remove work time from a member (Manage Server)").addUserOption(o => o.setName("member").setDescription("Member").setRequired(true)).addStringOption(o => o.setName("duration").setDescription("Examples: 30m, 2h, 1d12h").setRequired(true)),
     new SlashCommandBuilder().setName("absence").setDescription("View a member's stream absence count").addUserOption(o => o.setName("member").setDescription("Member").setRequired(true)),
+    new SlashCommandBuilder().setName("absences").setDescription("List all members with recorded absences"),
     new SlashCommandBuilder().setName("addabsence").setDescription("Add absences to a member (Manage Server)").addUserOption(o => o.setName("member").setDescription("Member").setRequired(true)).addIntegerOption(o => o.setName("amount").setDescription("Number of absences to add").setMinValue(1).setMaxValue(10000).setRequired(true)),
     new SlashCommandBuilder().setName("removeabsence").setDescription("Remove absences from a member (Manage Server)").addUserOption(o => o.setName("member").setDescription("Member").setRequired(true)).addIntegerOption(o => o.setName("amount").setDescription("Number of absences to remove").setMinValue(1).setMaxValue(10000).setRequired(true))
   ].map(command => command.toJSON());
