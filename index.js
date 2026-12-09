@@ -327,7 +327,7 @@ async function sendModerationActionLog(payload, eventMessageId) {
   }
   const history = userId ? ((await db.get("kickRecentMessages_" + userId).catch(() => [])) || []) : [];
   const memberLog = history.length
-    ? "```ansi\n" + history.slice(-5).map((m, i) => ["١", "٢", "٣", "٤", "٥"][i] + ". " + formatMemberMessage(m.content)).join("\n") + "\n```"
+    ? "```ansi\n" + history.slice(-5).map((m, i) => ["1", "2", "3", "4", "5"][i] + ". " + formatMemberMessage(m.content)).join("\n") + "\n```"
     : "لا توجد رسائل محفوظة لهذا العضو قبل تنفيذ العقوبة.";
   const color = !isTimeout || durationMs >= 86400000 ? 0xe74c3c : 0xf1c40f;
   const title = isTimeout ? "⏱️ TIMEOUT Action" : "🔨 BAN Action";
