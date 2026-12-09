@@ -289,7 +289,7 @@ async function sendModerationActionLog(payload, eventMessageId) {
     console.error((isTimeout ? "Timeout" : "Ban") + " log skipped: configure " + (isTimeout ? "TIMEOUT_LOG_CHANNEL_ID" : "BAN_LOG_CHANNEL_ID") + " (or MODERATION_LOG_CHANNEL_ID fallback) in Railway.");
     return;
   }
-  if (!/^\\d{17,20}$/.test(logChannelId)) {
+  if (!/^\d{17,20}$/.test(logChannelId)) {
     throw new Error((isTimeout ? "TIMEOUT_LOG_CHANNEL_ID" : "BAN_LOG_CHANNEL_ID") + " is not a valid Discord channel ID after trimming spaces/quotes.");
   }
   const durationMs = isTimeout ? Math.max(0, new Date(expiresAt).getTime() - new Date(createdAt).getTime()) : 0;
