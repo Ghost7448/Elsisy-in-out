@@ -36,10 +36,12 @@ const KICK_USERNAME = (
 
 const KICK_CLIENT_ID = process.env.KICK_CLIENT_ID;
 const KICK_CLIENT_SECRET = process.env.KICK_CLIENT_SECRET;
-const MODERATION_LOG_CHANNEL_ID = process.env.MODERATION_LOG_CHANNEL_ID || "";
+// Clean Railway env values: pasted channel IDs sometimes contain spaces or quote characters.
+const cleanChannelId = value => String(value || "").trim().replace(/^["']+|["']+$/g, "").trim();
+const MODERATION_LOG_CHANNEL_ID = cleanChannelId(process.env.MODERATION_LOG_CHANNEL_ID);
 // Separate destinations for each moderation action; legacy channel remains a fallback.
-const BAN_LOG_CHANNEL_ID = process.env.BAN_LOG_CHANNEL_ID || MODERATION_LOG_CHANNEL_ID;
-const TIMEOUT_LOG_CHANNEL_ID = process.env.TIMEOUT_LOG_CHANNEL_ID || MODERATION_LOG_CHANNEL_ID;
+const BAN_LOG_CHANNEL_ID = cleanChannelId(process.env.BAN_LOG_CHANNEL_ID) || MODERATION_LOG_CHANNEL_ID;
+const TIMEOUT_LOG_CHANNEL_ID = cleanChannelId(process.env.TIMEOUT_LOG_CHANNEL_ID) || MODERATION_LOG_CHANNEL_ID;
 const STREAM_REPORT_CHANNEL_ID = process.env.STREAM_REPORT_CHANNEL_ID || "";
 const VACATION_ROLE_ID = "1540678957580689408";
 const REQUIRED_COMMAND_ROLE_ID = "1529144144096919623";
@@ -283,7 +285,13 @@ async function sendModerationActionLog(payload, eventMessageId) {
   const expiresAt = metadata.expires_at || null;
   const isTimeout = Boolean(expiresAt);
   const logChannelId = isTimeout ? TIMEOUT_LOG_CHANNEL_ID : BAN_LOG_CHANNEL_ID;
-  if (!logChannelId) { console.warn((isTimeout ? "Timeout" : "Ban") + " log skipped: configure " + (isTimeout ? "TIMEOUT_LOG_CHANNEL_ID" : "BAN_LOG_CHANNEL_ID") + "."); return; }
+  if (!logChannelId) {
+    console.error((isTimeout ? "Timeout" : "Ban") + " log skipped: configure " + (isTimeout ? "TIMEOUT_LOG_CHANNEL_ID" : "BAN_LOG_CHANNEL_ID") + " (or MODERATION_LOG_CHANNEL_ID fallback) in Railway.");
+    return;
+  }
+  if (!/^\\d{17,20}$/.test(logChannelId)) {
+    throw new Error((isTimeout ? "TIMEOUT_LOG_CHANNEL_ID" : "BAN_LOG_CHANNEL_ID") + " is not a valid Discord channel ID after trimming spaces/quotes.");
+  }
   const durationMs = isTimeout ? Math.max(0, new Date(expiresAt).getTime() - new Date(createdAt).getTime()) : 0;
   const type = isTimeout ? "timeout" : "ban";
   const moderatorId = moderator.user_id || moderator.id || "";
