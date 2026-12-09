@@ -498,7 +498,8 @@ async function buildStreamReportEmbed(session, results, endedAt) {
       const entered = attendance.firstClockInAt ? " • دخل <t:" + Math.floor(attendance.firstClockInAt / 1000) + ":t>" : "";
       const exited = attendance.lastClockOutAt ? " • خرج <t:" + Math.floor(attendance.lastClockOutAt / 1000) + ":t>" : "";
       const attendanceCount = Math.max(0, Number(item.attendanceCount ?? await db.get("streamAttendanceCount_" + item.discordId).catch(() => 0)) || 0);
-      return member + (item.isVacation ? " 🌴 **إجازة**" : "") + " — **" + formatWorkDuration(item.workedMs) + "** (حضر " + attendanceCount + " ستريم)" + entered + exited;
+      const durationText = item.isVacation && item.workedMs <= 0 ? "" : " — **" + formatWorkDuration(item.workedMs) + "**";
+      return member + (item.isVacation ? " 🌴 **إجازة**" : "") + durationText + " (حضر " + attendanceCount + " ستريم)" + entered + exited;
     }));    return rows.join("\n") + (items.length > 18 ? "\n... و " + (items.length - 18) + " آخرين" : "");
   };
   const duration = Math.max(0, new Date(endedAt).getTime() - new Date(session.startedAt).getTime());
