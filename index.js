@@ -1479,8 +1479,7 @@ async function handleAdminRemovalCommand(interaction) {
     await refreshTotalActionMessages().catch(error => console.error("Total Action refresh after Kick unlink failed:", error));
     await interaction.editReply(
       "✅ تم إلغاء تسجيل **" + safeLogText(username, 40) + "** وفك ربطه بحساب Discord " +
-      "<@" + userId + ">.
-ساعات الحضور والغيابات وإحصائيات الـ Moderation القديمة محفوظة ولم يتم حذفها."
+      "<@" + userId + ">.\nساعات الحضور والغيابات وإحصائيات الـ Moderation القديمة محفوظة ولم يتم حذفها."
     );
     console.log("Kick account unlinked without deleting history:", { moderatorId: interaction.user.id, discordId: userId, kickUsername: normalized });
     return true;
