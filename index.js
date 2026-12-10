@@ -399,12 +399,12 @@ async function handleKickLivestreamStatusEvent(payload) {
         : null
     };
 
-    // Establish the session immediately; refresh the visible panel without
-    // making the webhook wait for Discord embed rendering.
-    await ensureStreamSession(currentLiveStreamData);
+    // Start the visible panel refresh immediately; session bookkeeping continues
+    // in parallel so a slow database read cannot hold up the LIVE indicator.
     updateBoard(!previousLive
       ? "<@&" + LIVE_ANNOUNCE_ROLE_ID + "> | <@&" + LIVE_ANNOUNCE_ROLE_ID_2 + ">"
       : null).catch(error => console.error("Live-start panel update failed:", error.message));
+    await ensureStreamSession(currentLiveStreamData);
     console.log("Kick stream start applied immediately:", currentLiveStreamData.started_at);
     return { live: true, startedAt: currentLiveStreamData.started_at };
   }
