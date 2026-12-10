@@ -661,9 +661,9 @@ async function getVacationMemberIds(discordIds) {
 
 async function buildStreamReportEmbed(session, results, endedAt) {
   const vacation = results.filter(item => item.isVacation && item.workedMs <= 0);
-  const attended = results.filter(item => item.workedMs > 0);
+  const attended = results.filter(item => item.workedMs > 0 || item.attendance?.firstClockInAt);
   const vacationTotal = results.filter(item => item.isVacation).length;
-  const absent = results.filter(item => !item.isVacation && item.workedMs <= 0);
+  const absent = results.filter(item => !item.isVacation && item.workedMs <= 0 && !item.attendance?.firstClockInAt);
   const breakEntries = Object.entries(session.breaks || {})
     .map(([discordId, entries]) => ({
       discordId,
