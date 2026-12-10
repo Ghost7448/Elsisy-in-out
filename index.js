@@ -933,6 +933,25 @@ async function clockOutEveryone() {
 
 // ================= LIVE STATUS =================
 
+function describeKickError(error, depth = 0) {
+  if (!error) return "Unknown error";
+  const parts = [];
+  const prefix = "  ".repeat(depth);
+  parts.push(prefix + (error.name || "Error") + ": " + (error.message || String(error)));
+  if (error.code) parts.push(prefix + "code: " + error.code);
+  if (error.cause && depth < 4) {
+    parts.push(prefix + "cause:");
+    parts.push(describeKickError(error.cause, depth + 1));
+  }
+  if (Array.isArray(error.errors) && depth < 4) {
+    parts.push(prefix + "nested errors:");
+    for (const nested of error.errors.slice(0, 8)) {
+      parts.push(describeKickError(nested, depth + 1));
+    }
+  }
+  return parts.join("\\n");
+}
+
 async function refreshKickStatus() {
   if (kickCheckPromise) return kickCheckPromise;
 
@@ -973,7 +992,8 @@ async function refreshKickStatus() {
       kickStatusError = error.name === "TimeoutError"
         ? "Kick API اتأخر في الرد لأكتر من 15 ثانية."
         : (error.message || "Unknown Kick API error");
-      console.error("Kick live status check failed:", kickStatusError);
+      const detailedKickError = describeKickError(error);
+      console.error("Kick live status check failed (full details):\\n" + detailedKickError);
 
       // Always refresh the panel, including the first failed check, so it does not
       // remain stuck on the generic checking message.
