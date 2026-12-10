@@ -399,12 +399,12 @@ async function handleKickLivestreamStatusEvent(payload) {
         : null
     };
 
-    // Update the visible board before doing session bookkeeping.
-    await updateBoard(!previousLive
-      ? "<@&" + LIVE_ANNOUNCE_ROLE_ID + "> | <@&" + LIVE_ANNOUNCE_ROLE_ID_2 + ">"
-      : null);
-
+    // Establish the session immediately; refresh the visible panel without
+    // making the webhook wait for Discord embed rendering.
     await ensureStreamSession(currentLiveStreamData);
+    updateBoard(!previousLive
+      ? "<@&" + LIVE_ANNOUNCE_ROLE_ID + "> | <@&" + LIVE_ANNOUNCE_ROLE_ID_2 + ">"
+      : null).catch(error => console.error("Live-start panel update failed:", error.message));
     console.log("Kick stream start applied immediately:", currentLiveStreamData.started_at);
     return { live: true, startedAt: currentLiveStreamData.started_at };
   }
@@ -448,10 +448,10 @@ async function handleKickLivestreamStatusEvent(payload) {
   }
 
   currentLiveStreamData = null;
-  await updateBoard();
-  await clockOutEveryone();
+  updateBoard().catch(error => console.error("Live-end panel update failed:", error.message));
   const matchingSession = await db.get("activeStreamSession").catch(() => null);
   if (matchingSession && (!startedAt || String(matchingSession.streamId) === startedAt)) {
+    // finishStreamSession closes active shifts itself; do not clock everyone out twice.
     await finishStreamSession(payload.ended_at || new Date().toISOString());
   }
   console.log("Kick stream end applied immediately:", startedAt || "unknown stream");
@@ -595,8 +595,14 @@ async function getVacationMemberIds(discordIds) {
     console.warn("Vacation role was not found in any connected Discord server:", VACATION_ROLE_ID);
     return new Set();
   }
+  // Prefer cached members; only fetch uncached members, all in parallel.
   const checks = await Promise.all(discordIds.map(async discordId => {
     for (const guild of guilds) {
+      const cached = guild.members.cache.get(discordId);
+      if (cached) {
+        if (cached.roles.cache.has(VACATION_ROLE_ID)) return discordId;
+        continue;
+      }
       const member = await guild.members.fetch(discordId).catch(() => null);
       if (member?.roles.cache.has(VACATION_ROLE_ID)) return discordId;
     }
@@ -675,16 +681,15 @@ async function buildStreamReportEmbed(session, results, endedAt) {
       const attendance = item.attendance || {};
       const entered = attendance.firstClockInAt
         ? " • دخول <t:" + Math.floor(attendance.firstClockInAt / 1000) + ":t>"
-        : "";
+        : " • وقت الدخول غير مسجل";
       const exited = attendance.lastClockOutAt
         ? " • خروج <t:" + Math.floor(attendance.lastClockOutAt / 1000) + ":t>"
-        : "";
+        : " • وقت الخروج غير مسجل";
       const attendedMinutes = Math.max(1, Math.floor((Number(item.workedMs) || 0) / 60000));
       const vacationLabel = item.isVacation ? " 🌴 إجازة • حضر" : " • حضر";
       return member +
         " — **" + attendedMinutes + " دقيقة**" +
         vacationLabel +
-        " • " + (Number(item.attendanceCount) || 0) + " ستريم" +
         entered + exited;
     }));
 
@@ -750,30 +755,47 @@ async function finishStreamSession(endedAt = new Date().toISOString()) {
       channelId: STREAM_REPORT_CHANNEL_ID
     });
 
-    // Close any active shifts first so the final per-stream durations are persisted.
+    // Close active shifts once, then reload the session so its final exit timestamps
+    // are included in the report (the previous in-memory copy was stale).
     await clockOutEveryone();
+    const refreshedSession = await db.get("activeStreamSession").catch(() => null);
+    if (refreshedSession && String(refreshedSession.streamId) === String(session.streamId)) {
+      Object.assign(session, refreshedSession);
+    }
     const snapshotKey = "streamFinalization_" + String(session.streamId);
     let results = await db.get(snapshotKey).catch(() => null);
     if (!Array.isArray(results)) {
       results = [];
       const expectedPeople = session.expected || [];
       const vacationIds = await getVacationMemberIds(expectedPeople.map(person => person.discordId));
-      for (const person of expectedPeople) {
+      const computed = await Promise.all(expectedPeople.map(async person => {
         const isVacation = vacationIds.has(person.discordId);
         const totalMs = await getMemberWorkMs(person.discordId);
         const workedMs = Math.max(0, totalMs - (Number(person.baselineMs) || 0));
         if (workedMs > 0) {
-          const countKey = "streamAttendanceCount_" + person.discordId;
-          const count = (Number(await db.get(countKey).catch(() => 0)) || 0) + 1;
-          results.push({ discordId: person.discordId, workedMs, attendanceCount: count, attendance: session.attendance?.[person.discordId] || {}, isVacation });
-        } else if (isVacation) {
-          results.push({ discordId: person.discordId, workedMs: 0, isVacation: true });
-        } else {
-          const countKey = "streamAbsenceCount_" + person.discordId;
-          const count = (Number(await db.get(countKey).catch(() => 0)) || 0) + 1;
-          results.push({ discordId: person.discordId, workedMs: 0, absenceCount: count, isVacation: false });
+          return {
+            discordId: person.discordId,
+            workedMs,
+            attendance: session.attendance?.[person.discordId] || {},
+            isVacation
+          };
         }
-      }
+        if (isVacation) return { discordId: person.discordId, workedMs: 0, isVacation: true };
+        return { discordId: person.discordId, workedMs: 0, isVacation: false };
+      }));
+      results = await Promise.all(computed.map(async item => {
+        if (item.workedMs > 0) {
+          const countKey = "streamAttendanceCount_" + item.discordId;
+          const count = (Number(await db.get(countKey).catch(() => 0)) || 0) + 1;
+          return { ...item, attendanceCount: count };
+        }
+        if (!item.isVacation) {
+          const countKey = "streamAbsenceCount_" + item.discordId;
+          const count = (Number(await db.get(countKey).catch(() => 0)) || 0) + 1;
+          return { ...item, absenceCount: count };
+        }
+        return item;
+      }));
       // Save the exact counts and durations before sending; retries reuse this snapshot.
       await db.set(snapshotKey, results);
     }
