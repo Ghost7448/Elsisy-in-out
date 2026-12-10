@@ -1451,6 +1451,12 @@ async function handleAdminRemovalCommand(interaction) {
       item.id.startsWith("moderationStats_") &&
       normalizeKickUsername(item.value?.moderatorUsername) === normalized
     );
+    const historicalKickId = kickId || (statsRecords[0]
+      ? statsRecords[0].id.slice("moderationStats_".length)
+      : null);
+    if (historicalKickId) {
+      await db.set("historicalModerationKickId_" + userId, String(historicalKickId));
+    }
 
     await db.delete("kickModeratorByUsername_" + normalized);
     await db.delete("kickModeratorUsernameByDiscord_" + userId);
@@ -1538,7 +1544,8 @@ async function handleStaffCommand(interaction) {
   const userId = member.id;
   if (name === "modstats") {
     await interaction.deferReply({ ephemeral: true });
-    const kickModeratorId = await db.get("kickModeratorDiscord_" + userId);
+    const kickModeratorId = await db.get("kickModeratorDiscord_" + userId) ||
+      await db.get("historicalModerationKickId_" + userId);
     const stats = kickModeratorId
       ? await db.get("moderationStats_" + String(kickModeratorId)) || { ban: 0, timeout: 0, kick: 0 }
       : await db.get("moderationStats_" + userId) || { ban: 0, timeout: 0, kick: 0 };
@@ -1840,6 +1847,7 @@ async function submitKickModeratorRegistration(interaction) {
     const kickId = item.id.slice("moderationStats_".length);
     await db.set(item.id, stats);
     await db.set("kickModeratorDiscord_" + discordId, kickId);
+    await db.delete("historicalModerationKickId_" + discordId).catch(() => {});
   }
 
   await interaction.reply({
