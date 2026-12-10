@@ -52,6 +52,11 @@ const KICK_API_POLL_MS = Math.max(
   3000,
   Number(process.env.KICK_API_POLL_MS) || 3000
 );
+const BREAK_DURATION_MS = 10 * 60 * 1000;
+const MAX_BREAKS_PER_STREAM = 3;
+const BREAK_EXPIRY_CHECK_MS = 5000;
+const attendanceActionLocks = new Set();
+let breakExpiryCheckRunning = false;
 
 if (!DISCORD_TOKEN) {
   throw new Error("Missing TOKEN (or DISCORD_TOKEN) environment variable.");
@@ -541,6 +546,38 @@ async function recordStreamAttendanceEvent(userId, type, at = Date.now()) {
   await db.set("activeStreamSession", session);
 }
 
+async function startStreamBreakEvent(userId, at = Date.now()) {
+  const session = await db.get("activeStreamSession").catch(() => null);
+  if (!session) throw new Error("There is no active stream session for break tracking.");
+  session.breaks = session.breaks || {};
+  const entries = Array.isArray(session.breaks[String(userId)]) ? session.breaks[String(userId)] : [];
+  if (entries.some(item => item && item.endedAt == null)) {
+    return { allowed: true, count: entries.length, alreadyActive: true };
+  }
+  if (entries.length >= MAX_BREAKS_PER_STREAM) {
+    return { allowed: false, count: entries.length };
+  }
+  entries.push({ startedAt: at, endedAt: null, durationMs: 0, reason: "active" });
+  session.breaks[String(userId)] = entries;
+  await db.set("activeStreamSession", session);
+  return { allowed: true, count: entries.length };
+}
+
+async function finishStreamBreakEvent(userId, endedAt = Date.now(), reason = "manual") {
+  const session = await db.get("activeStreamSession").catch(() => null);
+  if (!session) return null;
+  session.breaks = session.breaks || {};
+  const entries = Array.isArray(session.breaks[String(userId)]) ? session.breaks[String(userId)] : [];
+  const active = [...entries].reverse().find(item => item && item.endedAt == null);
+  if (!active) return null;
+  active.endedAt = endedAt;
+  active.durationMs = Math.max(0, endedAt - Number(active.startedAt || endedAt));
+  active.reason = reason;
+  session.breaks[String(userId)] = entries;
+  await db.set("activeStreamSession", session);
+  return active;
+}
+
 async function ensureStreamSession(stream) {
   if (!stream) return null;
   const startedAt = stream.started_at || new Date().toISOString();
@@ -571,6 +608,7 @@ async function ensureStreamSession(stream) {
     title: String(stream.title || "Kick Stream"),
     expected,
     attendance,
+    breaks: {},
     peakViewers: stream.viewer_count == null ? 0 : Number(stream.viewer_count),
     lastViewers: stream.viewer_count == null ? null : Number(stream.viewer_count),
     banCount: 0,
@@ -621,6 +659,18 @@ async function buildStreamReportEmbed(session, results, endedAt) {
   const attended = results.filter(item => item.workedMs > 0);
   const vacationTotal = results.filter(item => item.isVacation).length;
   const absent = results.filter(item => !item.isVacation && item.workedMs <= 0);
+  const breakEntries = Object.entries(session.breaks || {})
+    .map(([discordId, entries]) => ({
+      discordId,
+      entries: Array.isArray(entries) ? entries.filter(Boolean) : []
+    }))
+    .filter(item => item.entries.length);
+  const totalBreaks = breakEntries.reduce((sum, item) => sum + item.entries.length, 0);
+  const totalBreakMs = breakEntries.reduce((sum, item) =>
+    sum + item.entries.reduce((part, entry) => {
+      const end = entry.endedAt == null ? new Date(endedAt).getTime() : Number(entry.endedAt);
+      return part + Math.max(0, Number(entry.durationMs) || end - Number(entry.startedAt || end));
+    }, 0), 0);
 
   const duration = Math.max(0, new Date(endedAt).getTime() - new Date(session.startedAt).getTime());
   const embed = new EmbedBuilder()
@@ -659,15 +709,22 @@ async function buildStreamReportEmbed(session, results, endedAt) {
           "🔨 Bans: **" + (Number(session.banCount) || 0) + "**\n" +
           "⏳ Timeouts: **" + (Number(session.timeoutCount) || 0) + "**",
         inline: true
+      },
+      {
+        name: "☕ ملخص البريك",
+        value:
+          "👥 أشخاص أخذوا بريك: **" + breakEntries.length + "**\n" +
+          "🔢 إجمالي فترات البريك: **" + totalBreaks + "**\n" +
+          "⏱️ إجمالي مدة البريك: **" + formatWorkDuration(totalBreakMs) + "**",
+        inline: true
       }
     );
 
-  // Keep each category readable and independently bounded. A maximum of two
-  // fields per category keeps the whole report within Discord's embed limits.
   const sections = [
-    { name: "🟢 قائمة الحضور", items: attended, kind: "attended", budget: 1400 },
-    { name: "🌴 قائمة الإجازات", items: vacation, kind: "vacation", budget: 1400 },
-    { name: "🔴 قائمة الغياب", items: absent, kind: "absent", budget: 1400 }
+    { name: "🟢 قائمة الحضور", items: attended, kind: "attended", budget: 1050 },
+    { name: "☕ قائمة البريك", items: breakEntries, kind: "break", budget: 1050 },
+    { name: "🌴 قائمة الإجازات", items: vacation, kind: "vacation", budget: 700 },
+    { name: "🔴 قائمة الغياب", items: absent, kind: "absent", budget: 700 }
   ];
 
   for (const section of sections) {
@@ -679,23 +736,37 @@ async function buildStreamReportEmbed(session, results, endedAt) {
     const rows = await Promise.all(section.items.map(async item => {
       const member = await formatDiscordMemberLabel(item.discordId);
       if (section.kind === "absent") {
-        return member + " — إجمالي الغياب: **" + (Number(item.absenceCount) || 0) + "**";
+        return member + "\n🔴 إجمالي الغياب: **" + (Number(item.absenceCount) || 0) + "**";
       }
-      if (section.kind === "vacation") return member + " 🌴 إجازة";
+      if (section.kind === "vacation") return member + "\n🌴 إجازة";
+      if (section.kind === "break") {
+        const totalMs = item.entries.reduce((sum, entry) => {
+          const end = entry.endedAt == null ? new Date(endedAt).getTime() : Number(entry.endedAt);
+          return sum + Math.max(0, Number(entry.durationMs) || end - Number(entry.startedAt || end));
+        }, 0);
+        const details = item.entries.map((entry, index) => {
+          const start = Number(entry.startedAt) || 0;
+          const end = entry.endedAt == null ? new Date(endedAt).getTime() : Number(entry.endedAt);
+          const breakMs = Math.max(0, Number(entry.durationMs) || end - start);
+          const endLabel = entry.endedAt == null ? "انتهى الستريم" : "<t:" + Math.floor(end / 1000) + ":t>";
+          return "• " + (index + 1) + ") <t:" + Math.floor(start / 1000) + ":t> → " + endLabel + " — **" + formatWorkDuration(breakMs) + "**";
+        });
+        return member + " — **" + item.entries.length + " بريك**\n⏱️ إجمالي البريك: **" + formatWorkDuration(totalMs) + "**\n" + details.join("\n");
+      }
 
       const attendance = item.attendance || {};
       const entered = attendance.firstClockInAt
-        ? " • دخول <t:" + Math.floor(attendance.firstClockInAt / 1000) + ":t>"
-        : " • وقت الدخول غير مسجل";
+        ? "<t:" + Math.floor(attendance.firstClockInAt / 1000) + ":t>"
+        : "غير مسجل";
       const exited = attendance.lastClockOutAt
-        ? " • خروج <t:" + Math.floor(attendance.lastClockOutAt / 1000) + ":t>"
-        : " • وقت الخروج غير مسجل";
-      const attendedMinutes = Math.max(1, Math.floor((Number(item.workedMs) || 0) / 60000));
-      const vacationLabel = item.isVacation ? " 🌴 إجازة • حضر" : " • حضر";
+        ? "<t:" + Math.floor(attendance.lastClockOutAt / 1000) + ":t>"
+        : "غير مسجل";
+      const vacationLabel = item.isVacation ? "\n🌴 إجازة • حضر" : "";
       return member +
-        " — **" + attendedMinutes + " دقيقة**" +
-        vacationLabel +
-        entered + exited;
+        "\n⏱️ مدة العمل: **" + formatWorkDuration(item.workedMs) + "**" +
+        "\n📥 الدخول: " + entered +
+        "\n📤 الخروج: " + exited +
+        vacationLabel;
     }));
 
     let budget = section.budget;
@@ -714,14 +785,14 @@ async function buildStreamReportEmbed(session, results, endedAt) {
     };
 
     for (const originalRow of rows) {
-      const row = originalRow.length > 360 ? originalRow.slice(0, 357) + "…" : originalRow;
+      const row = originalRow.length > 650 ? originalRow.slice(0, 647) + "…" : originalRow;
       const extra = row.length + (current ? 1 : 0);
       if (extra > budget) {
         omitted++;
         continue;
       }
       if (current && current.length + 1 + row.length > 950) flush();
-      current = current ? current + "\n" + row : row;
+      current = current ? current + "\n\n" + row : row;
       budget -= extra;
     }
     flush();
@@ -1191,19 +1262,92 @@ async function updateBoardStatusFast() {
   }
 }
 
-async function closeAttendanceSession(userId) {
-  const [statusValue,startValue,breakValue,totalValue]=await Promise.all([
+async function closeAttendanceSession(userId, reason = "manual_clock_out", closedAt = Date.now(), expectedBreakDeadline = null) {
+  const [statusValue,startValue,breakValue,totalValue,deadlineValue]=await Promise.all([
     db.get("status_"+userId),db.get("shiftStart_"+userId),
-    db.get("breakStart_"+userId),db.get("totalWorkMs_"+userId)
+    db.get("breakStart_"+userId),db.get("totalWorkMs_"+userId),
+    db.get("breakDeadline_"+userId)
   ]);
+  if (expectedBreakDeadline != null &&
+      (statusValue !== "break" || Number(deadlineValue) !== Number(expectedBreakDeadline) || closedAt < Number(expectedBreakDeadline))) {
+    return false;
+  }
   const start=Number(startValue)||0,breakStart=Number(breakValue)||0,total=Number(totalValue)||0;
-  if (statusValue === "working" || statusValue === "break") await recordStreamAttendanceEvent(userId, "out", Date.now());
+  if (statusValue === "break") await finishStreamBreakEvent(userId, closedAt, reason);
+  if (statusValue === "working" || statusValue === "break") await recordStreamAttendanceEvent(userId, "out", closedAt);
   let worked=0;
-  if(statusValue==="working"&&start)worked=Math.max(0,Date.now()-start);
+  if(statusValue==="working"&&start)worked=Math.max(0,closedAt-start);
   else if(statusValue==="break"&&start)worked=Math.max(0,breakStart-start);
-  const writes=[db.set("status_"+userId,"off"),db.delete("shiftStart_"+userId),db.delete("breakStart_"+userId)];
+  const writes=[
+    db.set("status_"+userId,"off"),
+    db.delete("shiftStart_"+userId),
+    db.delete("breakStart_"+userId),
+    db.delete("breakDeadline_"+userId)
+  ];
   if(worked>0)writes.push(db.set("totalWorkMs_"+userId,total+worked));
   await Promise.all(writes);
+  return statusValue === "working" || statusValue === "break";
+}
+
+async function sendBreakExpiredDm(userId) {
+  const liveUrl = "https://kick.com/" + encodeURIComponent(KICK_USERNAME);
+  try {
+    const user = await client.users.fetch(String(userId));
+    await user.send({
+      embeds: [
+        responseEmbed(
+          "⏰ انتهى وقت الـ Break",
+          "فترة البريك بتاعتك خلصت بعد 10 دقايق، وتم وضعك تلقائيًا في **Clock Out**.\n\nعشان ترجع للشيفت، ادخل على روم Kick من الزر تحت، وبعدها اعمل **Clock In** من لوحة الحضور.",
+          0xe74c3c
+        )
+      ],
+      components: [
+        new ActionRowBuilder().addComponents(
+          new ButtonBuilder()
+            .setLabel("الدخول إلى روم Kick")
+            .setStyle(ButtonStyle.Link)
+            .setURL(liveUrl)
+        )
+      ],
+      allowedMentions: { parse: [] }
+    });
+  } catch (error) {
+    console.warn("Could not send break-expired DM:", { userId, message: error.message });
+  }
+}
+
+async function checkExpiredBreaks() {
+  if (breakExpiryCheckRunning) return;
+  breakExpiryCheckRunning = true;
+  let boardChanged = false;
+  try {
+    const all = await db.all();
+    const activeBreaks = all
+      .filter(item => item.id.startsWith("status_") && item.value === "break")
+      .map(item => item.id.slice("status_".length));
+    const now = Date.now();
+    for (const userId of activeBreaks) {
+      if (attendanceActionLocks.has(userId)) continue;
+      const deadline = Number(await db.get("breakDeadline_" + userId).catch(() => 0)) || 0;
+      if (!deadline || now < deadline) continue;
+      attendanceActionLocks.add(userId);
+      try {
+        const closed = await closeAttendanceSession(userId, "break_expired", now, deadline);
+        if (closed) {
+          boardChanged = true;
+          await sendBreakExpiredDm(userId);
+          console.log("Break expired; member automatically clocked out:", userId);
+        }
+      } finally {
+        attendanceActionLocks.delete(userId);
+      }
+    }
+    if (boardChanged) await updateBoard();
+  } catch (error) {
+    console.error("Break expiry check failed:", error);
+  } finally {
+    breakExpiryCheckRunning = false;
+  }
 }
 
 async function clockOutEveryone() {
@@ -1214,7 +1358,12 @@ async function clockOutEveryone() {
     .filter(item=>item.id.startsWith("status_")&&(item.value==="working"||item.value==="break"))
     .map(item=>item.id.slice("status_".length));
   if(activeUsers.length){
-    await Promise.all(activeUsers.map(userId=>closeAttendanceSession(userId)));
+    await Promise.all(activeUsers.map(async userId => {
+      if (attendanceActionLocks.has(userId)) return;
+      attendanceActionLocks.add(userId);
+      try { await closeAttendanceSession(userId, "stream_end"); }
+      finally { attendanceActionLocks.delete(userId); }
+    }));
     changed=true;
   }
 
@@ -2081,6 +2230,13 @@ client.on(Events.InteractionCreate, async interaction => {
     }
 
     const userId = interaction.user.id;
+    if (attendanceActionLocks.has(userId)) {
+      return interaction.editReply({
+        embeds: [responseEmbed("⏳ جاري تحديث حالتك", "استنى لحظة وجرب تاني.", 0xf1c40f)]
+      });
+    }
+    attendanceActionLocks.add(userId);
+    try {
     const status = await db.get("status_" + userId) || "off";
     const now = Date.now();
 
@@ -2126,7 +2282,7 @@ client.on(Events.InteractionCreate, async interaction => {
         });
       }
 
-      await closeAttendanceSession(userId);
+      await closeAttendanceSession(userId, "manual_clock_out");
       await updateBoard();
 
       return interaction.editReply({
@@ -2155,8 +2311,21 @@ client.on(Events.InteractionCreate, async interaction => {
       }
 
       if (status === "working") {
+        await ensureStreamSession(currentLiveStreamData);
+        const breakState = await startStreamBreakEvent(userId, now);
+        if (!breakState.allowed) {
+          return interaction.editReply({
+            embeds: [responseEmbed(
+              "⛔ وصلت للحد الأقصى",
+              "استخدمت **3 فترات Break** خلال الستريم الحالي. مش متاح تبدأ Break تاني في نفس الستريم.",
+              0xe74c3c
+            )]
+          });
+        }
+        const deadline = now + BREAK_DURATION_MS;
         await db.set("status_" + userId, "break");
         await db.set("breakStart_" + userId, now);
+        await db.set("breakDeadline_" + userId, deadline);
 
         await updateBoard();
 
@@ -2164,7 +2333,7 @@ client.on(Events.InteractionCreate, async interaction => {
           embeds: [
             responseEmbed(
               "☕ بدأت فترة الـ Break",
-              "لما تخلص اضغط زر Break / Resume تاني.",
+              "معاك **10 دقايق**. بعد انتهاء الوقت هتتحول تلقائيًا إلى Clock Out.\n**المتبقي من فترات البريك:** " + (MAX_BREAKS_PER_STREAM - breakState.count) + " من " + MAX_BREAKS_PER_STREAM,
               0xf1c40f
             )
           ]
@@ -2173,9 +2342,11 @@ client.on(Events.InteractionCreate, async interaction => {
 
       if (status === "break") {
         const bs=Number(await db.get("breakStart_"+userId))||now,ss=Number(await db.get("shiftStart_"+userId))||now;
+        await finishStreamBreakEvent(userId, now, "manual_resume");
         await db.set("shiftStart_"+userId,ss+Math.max(0,now-bs));
         await db.set("status_" + userId, "working");
         await db.delete("breakStart_" + userId);
+        await db.delete("breakDeadline_" + userId);
 
         await updateBoard();
 
@@ -2183,12 +2354,15 @@ client.on(Events.InteractionCreate, async interaction => {
           embeds: [
             responseEmbed(
               "▶️ انتهت فترة الـ Break",
-              "رجعت للشيفت تاني.",
+              "رجعت للشيفت تاني. وقت البريك مش بيتحسب من ساعات العمل.",
               0x2ecc71
             )
           ]
         });
       }
+    }
+    } finally {
+      attendanceActionLocks.delete(userId);
     }
   } catch (error) {
     console.error("Button interaction error:", error);
@@ -2295,6 +2469,10 @@ client.once(Events.ClientReady, async readyClient => {
     try { await refreshTotalActionMessages(); }
     catch (error) { console.error("Total Action auto-refresh cycle failed:", error); }
   }, 60000);
+
+  // Enforce the 10-minute break limit even after a bot restart.
+  await checkExpiredBreaks();
+  setInterval(checkExpiredBreaks, BREAK_EXPIRY_CHECK_MS);
 
   console.log("Leaderboard LIVE auto-refresh enabled: every 10 seconds.");
   console.log("Total Action auto-refresh enabled: every 60 seconds.");
