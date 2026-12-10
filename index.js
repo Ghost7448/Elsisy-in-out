@@ -42,7 +42,7 @@ const MODERATION_LOG_CHANNEL_ID = cleanChannelId(process.env.MODERATION_LOG_CHAN
 // Separate destinations for each moderation action; legacy channel remains a fallback.
 const BAN_LOG_CHANNEL_ID = cleanChannelId(process.env.BAN_LOG_CHANNEL_ID) || MODERATION_LOG_CHANNEL_ID;
 const TIMEOUT_LOG_CHANNEL_ID = cleanChannelId(process.env.TIMEOUT_LOG_CHANNEL_ID) || MODERATION_LOG_CHANNEL_ID;
-const STREAM_REPORT_CHANNEL_ID = process.env.STREAM_REPORT_CHANNEL_ID || "";
+const STREAM_REPORT_CHANNEL_ID = cleanChannelId(process.env.STREAM_REPORT_CHANNEL_ID);
 const VACATION_ROLE_ID = "1540678957580689408";
 const REQUIRED_COMMAND_ROLE_ID = "1529144144096919623";
 const KICK_WEBHOOK_PATH = process.env.KICK_WEBHOOK_PATH || "/kick/webhook";
@@ -540,9 +540,15 @@ async function finishStreamSession(endedAt = new Date().toISOString()) {
       return false;
     }
     if (!STREAM_REPORT_CHANNEL_ID) {
-      console.error("Stream report skipped: set STREAM_REPORT_CHANNEL_ID in Railway.");
+      console.error("Stream report skipped: STREAM_REPORT_CHANNEL_ID is empty in Railway.");
       return false;
     }
+
+    console.log("Stream report finalization started:", {
+      streamId: session.streamId,
+      endedAt,
+      channelId: STREAM_REPORT_CHANNEL_ID
+    });
 
     // Close any active shifts first so the final per-stream durations are persisted.
     await clockOutEveryone();
@@ -570,12 +576,23 @@ async function finishStreamSession(endedAt = new Date().toISOString()) {
       }
     }
 
-    const channel = await client.channels.fetch(STREAM_REPORT_CHANNEL_ID);
+    let channel;
+    try {
+      channel = await client.channels.fetch(STREAM_REPORT_CHANNEL_ID);
+    } catch (error) {
+      console.error("Stream report channel fetch failed:", error.message);
+      throw error;
+    }
     if (!channel || !channel.isTextBased() || !channel.send) {
       throw new Error("STREAM_REPORT_CHANNEL_ID is inaccessible or not a text channel.");
     }
     const embed = await buildStreamReportEmbed(session, results, endedAt);
-    await channel.send({ embeds: [embed], allowedMentions: { parse: [] } });
+    try {
+      await channel.send({ embeds: [embed], allowedMentions: { parse: [] } });
+    } catch (error) {
+      console.error("Stream report Discord send failed:", error.message);
+      throw error;
+    }
     await db.set(reportKey, true);
     await db.delete("activeStreamSession");
     console.log("Stream end report sent:", session.streamId);
@@ -926,8 +943,15 @@ async function refreshKickStatus() {
       if (currentLive) {
         await ensureStreamSession(currentLiveStreamData);
         await updateStreamViewerSnapshot(currentLiveStreamData);
-      } else if (previousLive || await db.get("activeStreamSession").catch(() => null)) {
-        await finishStreamSession(new Date().toISOString());
+      } else {
+        const activeSession = await db.get("activeStreamSession").catch(() => null);
+        if (previousLive || activeSession) {
+          console.log("Kick stream is offline; attempting stream report:", {
+            wasPreviouslyLive: previousLive,
+            activeSessionId: activeSession?.streamId || null
+          });
+          await finishStreamSession(new Date().toISOString());
+        }
       }
 
       const wentLive=currentLive&&previousKnown&&!previousLive;
