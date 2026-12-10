@@ -513,38 +513,72 @@ async function buildStreamReportEmbed(session, results, endedAt) {
   const vacation = results.filter(item => item.isVacation && item.workedMs <= 0);
   const attended = results.filter(item => item.workedMs > 0);
   const absent = results.filter(item => !item.isVacation && item.workedMs <= 0);
+
   const formatRows = async (items, absentList = false) => {
-    if (!items.length) return "لا يوجد";
-    const rows = await Promise.all(items.slice(0, 18).map(async item => {
+    if (!items.length) return ["لا يوجد"];
+    const rows = await Promise.all(items.map(async item => {
       const member = await formatDiscordMemberLabel(item.discordId);
-      if (absentList) return member + " — دي المرة رقم **" + item.absenceCount + "** للغياب (إجمالي مرات الغياب: " + item.absenceCount + ")";
+      if (absentList) {
+        return member + " — دي المرة رقم **" + item.absenceCount + "** للغياب (إجمالي مرات الغياب: " + item.absenceCount + ")";
+      }
       const attendance = item.attendance || {};
       const entered = attendance.firstClockInAt ? " • دخل <t:" + Math.floor(attendance.firstClockInAt / 1000) + ":t>" : "";
       const exited = attendance.lastClockOutAt ? " • خرج <t:" + Math.floor(attendance.lastClockOutAt / 1000) + ":t>" : "";
       const attendanceCount = Math.max(0, Number(item.attendanceCount ?? await db.get("streamAttendanceCount_" + item.discordId).catch(() => 0)) || 0);
       const durationText = item.isVacation && item.workedMs <= 0 ? "" : " — **" + formatWorkDuration(item.workedMs) + "**";
       return member + (item.isVacation ? " 🌴 **إجازة**" : "") + durationText + " (حضر " + attendanceCount + " ستريم)" + entered + exited;
-    }));    return rows.join("\n") + (items.length > 18 ? "\n... و " + (items.length - 18) + " آخرين" : "");
+    }));
+
+    // Discord limits each embed field value to 1024 characters. Split at row
+    // boundaries so long attendance lists never invalidate the whole report.
+    const chunks = [];
+    let current = "";
+    for (const row of rows) {
+      const safeRow = row.length > 900 ? row.slice(0, 897) + "…" : row;
+      const candidate = current ? current + "\n" + safeRow : safeRow;
+      if (candidate.length > 950 && current) {
+        chunks.push(current);
+        current = safeRow;
+      } else {
+        current = candidate;
+      }
+    }
+    if (current) chunks.push(current);
+    return chunks;
   };
+
   const duration = Math.max(0, new Date(endedAt).getTime() - new Date(session.startedAt).getTime());
-  return new EmbedBuilder()
+  const embed = new EmbedBuilder()
     .setColor(0x8b0000)
     .setTitle("📊 Stream End Report")
     .setDescription("**القناة:** [" + safeLogText(KICK_USERNAME, 80) + "](https://kick.com/" + encodeURIComponent(KICK_USERNAME) + ")\n**الستريم:** " + safeLogText(session.title, 180) + "\n**بداية:** <t:" + Math.floor(new Date(session.startedAt).getTime()/1000) + ":f>\n**نهاية:** <t:" + Math.floor(new Date(endedAt).getTime()/1000) + ":f>")
-    .addFields(
-      { name: "⏱️ مدة الستريم", value: "**" + formatWorkDuration(duration) + "**", inline: false },
-      { name: "🟢 حضروا (" + attended.length + ")", value: await formatRows(attended), inline: false },
-      { name: "🌴 الإجازة (" + vacation.length + ")", value: await formatRows(vacation), inline: false },
-      { name: "🔴 محضروش (" + absent.length + ")", value: await formatRows(absent, true), inline: false },
-      { name: "🔨 Bans أثناء الستريم", value: String(Number(session.banCount) || 0), inline: true },
-      { name: "⏱️ Timeouts أثناء الستريم", value: String(Number(session.timeoutCount) || 0), inline: true },
-      { name: "👀 المشاهدون عند الإغلاق (آخر قراءة قبل الإغلاق)", value: session.lastViewers == null ? "غير متاح" : String(session.lastViewers), inline: true },
-      { name: "📈 أعلى عدد مشاهدين مرصود", value: String(Number(session.peakViewers) || 0), inline: true }
-    )
-    .setFooter({ text: "Elsisy • Stream attendance report" })
-    .setTimestamp(new Date(endedAt));
-}
+    .addFields({ name: "⏱️ مدة الستريم", value: "**" + formatWorkDuration(duration) + "**", inline: false });
 
+  const sections = [
+    { name: "🟢 حضروا", items: attended, absentList: false },
+    { name: "🌴 الإجازة", items: vacation, absentList: false },
+    { name: "🔴 محضروش", items: absent, absentList: true }
+  ];
+  for (const section of sections) {
+    const chunks = await formatRows(section.items, section.absentList);
+    chunks.forEach((value, index) => {
+      embed.addFields({
+        name: section.name + " (" + section.items.length + ")" + (index ? " • تكملة " + (index + 1) : ""),
+        value,
+        inline: false
+      });
+    });
+  }
+
+  embed.addFields(
+    { name: "🔨 Bans أثناء الستريم", value: String(Number(session.banCount) || 0), inline: true },
+    { name: "⏱️ Timeouts أثناء الستريم", value: String(Number(session.timeoutCount) || 0), inline: true },
+    { name: "👀 المشاهدون عند الإغلاق (آخر قراءة قبل الإغلاق)", value: session.lastViewers == null ? "غير متاح" : String(session.lastViewers), inline: true },
+    { name: "📈 أعلى عدد مشاهدين مرصود", value: String(Number(session.peakViewers) || 0), inline: true }
+  );
+  embed.setFooter({ text: "Elsisy • Stream attendance report" }).setTimestamp(new Date(endedAt));
+  return embed;
+}
 async function finishStreamSession(endedAt = new Date().toISOString()) {
   if (streamFinalizationPromise) return streamFinalizationPromise;
   streamFinalizationPromise = (async () => {
