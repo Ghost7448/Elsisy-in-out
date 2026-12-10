@@ -568,8 +568,13 @@ async function finishStreamBreakEvent(userId, endedAt = Date.now(), reason = "ma
   if (!session) return null;
   session.breaks = session.breaks || {};
   const entries = Array.isArray(session.breaks[String(userId)]) ? session.breaks[String(userId)] : [];
-  const active = [...entries].reverse().find(item => item && item.endedAt == null);
-  if (!active) return null;
+  let active = [...entries].reverse().find(item => item && item.endedAt == null);
+  if (!active) {
+    const legacyBreakStart = Number(await db.get("breakStart_" + userId).catch(() => 0)) || 0;
+    if (!legacyBreakStart) return null;
+    active = { startedAt: legacyBreakStart, endedAt: null, durationMs: 0, reason: "legacy_break" };
+    entries.push(active);
+  }
   active.endedAt = endedAt;
   active.durationMs = Math.max(0, endedAt - Number(active.startedAt || endedAt));
   active.reason = reason;
@@ -1329,8 +1334,14 @@ async function checkExpiredBreaks() {
     const now = Date.now();
     for (const userId of activeBreaks) {
       if (attendanceActionLocks.has(userId)) continue;
-      const deadline = Number(await db.get("breakDeadline_" + userId).catch(() => 0)) || 0;
-      if (!deadline || now < deadline) continue;
+      let deadline = Number(await db.get("breakDeadline_" + userId).catch(() => 0)) || 0;
+      if (!deadline) {
+        const legacyBreakStart = Number(await db.get("breakStart_" + userId).catch(() => 0)) || 0;
+        if (!legacyBreakStart) continue;
+        deadline = legacyBreakStart + BREAK_DURATION_MS;
+        await db.set("breakDeadline_" + userId, deadline);
+      }
+      if (now < deadline) continue;
       attendanceActionLocks.add(userId);
       try {
         const closed = await closeAttendanceSession(userId, "break_expired", now, deadline);
@@ -1351,6 +1362,14 @@ async function checkExpiredBreaks() {
   }
 }
 
+async function waitForAttendanceAction(userId, maxWaitMs = 5000) {
+  const deadline = Date.now() + maxWaitMs;
+  while (attendanceActionLocks.has(userId) && Date.now() < deadline) {
+    await new Promise(resolve => setTimeout(resolve, 50));
+  }
+  return !attendanceActionLocks.has(userId);
+}
+
 async function clockOutEveryone() {
   const all = await db.all();
   let changed = false;
@@ -1360,7 +1379,11 @@ async function clockOutEveryone() {
     .map(item=>item.id.slice("status_".length));
   if(activeUsers.length){
     await Promise.all(activeUsers.map(async userId => {
-      if (attendanceActionLocks.has(userId)) return;
+      await waitForAttendanceAction(userId);
+      if (attendanceActionLocks.has(userId)) {
+        console.warn("Could not acquire attendance lock during stream finalization:", userId);
+        return;
+      }
       attendanceActionLocks.add(userId);
       try { await closeAttendanceSession(userId, "stream_end"); }
       finally { attendanceActionLocks.delete(userId); }
