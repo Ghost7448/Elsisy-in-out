@@ -47,11 +47,10 @@ const STREAM_REPORT_CHANNEL_ID = cleanChannelId(process.env.STREAM_REPORT_CHANNE
 const VACATION_ROLE_ID = "1540678957580689408";
 const REQUIRED_COMMAND_ROLE_ID = "1529144144096919623";
 const KICK_WEBHOOK_PATH = process.env.KICK_WEBHOOK_PATH || "/kick/webhook";
-// Check Kick live status every 5 seconds by default.
-// Keep a 5-second floor to avoid excessive API polling.
+// Poll frequently as a fallback; verified Kick webhooks remain the primary instant signal.
 const KICK_API_POLL_MS = Math.max(
-  5000,
-  Number(process.env.KICK_API_POLL_MS) || 5000
+  3000,
+  Number(process.env.KICK_API_POLL_MS) || 3000
 );
 
 if (!DISCORD_TOKEN) {
@@ -1173,9 +1172,13 @@ async function refreshKickStatus() {
     try {
       const previousKnown = kickStatusKnown;
       const previousLive = kickLive;
-      let currentLive = await fetchKickLiveStatus();
       const webhookOverrideIsFresh = kickWebhookStatusOverride &&
-        Date.now() - kickWebhookStatusOverride.receivedAt < 30000;
+        Date.now() - kickWebhookStatusOverride.receivedAt < 120000;
+      // Do not wait for the public API when a verified webhook has just told us
+      // the exact live state. This avoids a slow/stale API response delaying UI updates.
+      let currentLive = webhookOverrideIsFresh
+        ? kickWebhookStatusOverride.isLive
+        : await fetchKickLiveStatus();
       if (webhookOverrideIsFresh) {
         currentLive = kickWebhookStatusOverride.isLive;
         if (currentLive && !currentLiveStreamData) {
