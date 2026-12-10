@@ -379,15 +379,17 @@ async function processKickWebhook(req, rawBody) {
   } else if (eventType === "moderation.banned") {
     await sendModerationActionLog(payload, eventId);
   } else if (eventType === "livestream.status.updated") {
-    if (payload.is_live) {
-      await ensureStreamSession({
-        started_at: payload.started_at,
-        title: payload.title,
-        viewer_count: currentLiveStreamData?.viewer_count ?? null
-      });
-    } else {
-      await finishStreamSession(payload.ended_at || new Date().toISOString());
-    }
+    // Kick webhooks can arrive late or out of order. Never create/finalize a
+    // session directly from the event payload: it may describe an older stream,
+    // and started_at may be absent. The public live-streams endpoint is the
+    // source of truth for the currently active stream and its real stream ID.
+    console.log("Kick livestream webhook received; verifying current channel state:", {
+      isLive: Boolean(payload.is_live),
+      startedAt: payload.started_at || null,
+      endedAt: payload.ended_at || null,
+      eventId: eventId || null
+    });
+    await refreshKickStatus();
   }
   if (eventId) await db.set("kickWebhookSeen_" + eventId, true);
   return { processed: true, eventType };
