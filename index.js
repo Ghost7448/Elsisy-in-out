@@ -420,8 +420,6 @@ async function handleKickLivestreamStatusEvent(payload) {
         endedStreamId: startedAt,
         activeStreamId: sessionToClose.streamId
       });
-      // Restore the newer stream's live state; the stale end event must not
-      // change the board or finalize the active session.
       kickLive = true;
       kickWebhookStatusOverride = {
         isLive: true,
@@ -437,12 +435,24 @@ async function handleKickLivestreamStatusEvent(payload) {
       await updateBoard();
       return { ignored: true, reason: "older_stream_ended" };
     }
+    if (Number.isFinite(sessionTime) && Number.isFinite(eventTime) && sessionTime < eventTime) {
+      // A previous session was left open. Finalize it at the new stream's
+      // start boundary, then do not attribute this end event to that session.
+      await finishStreamSession(startedAt);
+    } else {
+      console.warn("Ignoring stream-end event with a mismatched session identity:", {
+        endedStreamId: startedAt,
+        activeStreamId: sessionToClose.streamId
+      });
+      return { ignored: true, reason: "stream_identity_mismatch" };
+    }
   }
 
   currentLiveStreamData = null;
   await updateBoard();
   await clockOutEveryone();
-  if (sessionToClose && (!startedAt || String(sessionToClose.streamId) === startedAt)) {
+  const matchingSession = await db.get("activeStreamSession").catch(() => null);
+  if (matchingSession && (!startedAt || String(matchingSession.streamId) === startedAt)) {
     await finishStreamSession(payload.ended_at || new Date().toISOString());
   }
   console.log("Kick stream end applied immediately:", startedAt || "unknown stream");
@@ -601,86 +611,119 @@ async function buildStreamReportEmbed(session, results, endedAt) {
   const attended = results.filter(item => item.workedMs > 0);
   const absent = results.filter(item => !item.isVacation && item.workedMs <= 0);
 
-  let reportRowsBudget = 4700;
-  const formatRows = async (items, absentList = false) => {
-    if (!items.length) return ["لا يوجد"];
-    const rows = await Promise.all(items.map(async item => {
-      const member = await formatDiscordMemberLabel(item.discordId);
-      if (absentList) {
-        return member + " — دي المرة رقم **" + item.absenceCount + "** للغياب (إجمالي مرات الغياب: " + item.absenceCount + ")";
-      }
-      const attendance = item.attendance || {};
-      const entered = attendance.firstClockInAt ? " • دخل <t:" + Math.floor(attendance.firstClockInAt / 1000) + ":t>" : "";
-      const exited = attendance.lastClockOutAt ? " • خرج <t:" + Math.floor(attendance.lastClockOutAt / 1000) + ":t>" : "";
-      const attendanceCount = Math.max(0, Number(item.attendanceCount ?? await db.get("streamAttendanceCount_" + item.discordId).catch(() => 0)) || 0);
-      const durationText = item.isVacation && item.workedMs <= 0 ? "" : " — **" + formatWorkDuration(item.workedMs) + "**";
-      return member + (item.isVacation ? " 🌴 **إجازة**" : "") + durationText + " (حضر " + attendanceCount + " ستريم)" + entered + exited;
-    }));
-
-    // Discord limits each embed field value to 1024 characters. Split at row
-    // boundaries so long attendance lists never invalidate the whole report.
-    const chunks = [];
-    let current = "";
-    let omitted = 0;
-    for (const row of rows) {
-      const safeRow = row.length > 900 ? row.slice(0, 897) + "…" : row;
-      const candidate = current ? current + "\n" + safeRow : safeRow;
-      const extraLength = safeRow.length + (current ? 1 : 0);
-      if (extraLength > reportRowsBudget) {
-        omitted++;
-        continue;
-      }
-      if (candidate.length > 950 && current) {
-        chunks.push(current);
-        current = safeRow;
-      } else {
-        current = candidate;
-      }
-      reportRowsBudget -= extraLength;
-    }
-    if (current) chunks.push(current);
-    if (omitted) {
-      const note = "… وتم اختصار " + omitted + " سجل لتوافق حدود Discord.";
-      if (chunks.length && chunks[chunks.length - 1].length + note.length + 1 <= 950) {
-        chunks[chunks.length - 1] += "\n" + note;
-      } else if (reportRowsBudget >= note.length) {
-        chunks.push(note);
-        reportRowsBudget -= note.length;
-      }
-    }
-    return chunks.length ? chunks : ["تم اختصار باقي السجلات لتوافق حدود Discord."];
-  };
-
   const duration = Math.max(0, new Date(endedAt).getTime() - new Date(session.startedAt).getTime());
   const embed = new EmbedBuilder()
     .setColor(0x8b0000)
-    .setTitle("📊 Stream End Report")
-    .setDescription("**القناة:** [" + safeLogText(KICK_USERNAME, 80) + "](https://kick.com/" + encodeURIComponent(KICK_USERNAME) + ")\n**الستريم:** " + safeLogText(session.title, 180) + "\n**بداية:** <t:" + Math.floor(new Date(session.startedAt).getTime()/1000) + ":f>\n**نهاية:** <t:" + Math.floor(new Date(endedAt).getTime()/1000) + ":f>")
-    .addFields({ name: "⏱️ مدة الستريم", value: "**" + formatWorkDuration(duration) + "**", inline: false });
+    .setTitle("📊 تقرير نهاية الستريم")
+    .setDescription(
+      "**القناة:** [" + safeLogText(KICK_USERNAME, 80) + "](https://kick.com/" + encodeURIComponent(KICK_USERNAME) + ")\n" +
+      "**عنوان البث:** " + safeLogText(session.title, 180) + "\n" +
+      "**بدأ:** <t:" + Math.floor(new Date(session.startedAt).getTime() / 1000) + ":f>\n" +
+      "**انتهى:** <t:" + Math.floor(new Date(endedAt).getTime() / 1000) + ":f>"
+    )
+    .addFields(
+      {
+        name: "📌 ملخص الحضور",
+        value:
+          "🟢 حضروا: **" + attended.length + "**\n" +
+          "🔴 غياب: **" + absent.length + "**\n" +
+          "🌴 إجازة: **" + vacation.length + "**",
+        inline: true
+      },
+      {
+        name: "⏱️ مدة الستريم",
+        value: "**" + formatWorkDuration(duration) + "**",
+        inline: true
+      },
+      {
+        name: "👀 المشاهدون",
+        value:
+          "آخر قراءة: **" + (session.lastViewers == null ? "غير متاح" : String(session.lastViewers)) + "**\n" +
+          "أعلى عدد: **" + (Number(session.peakViewers) || 0) + "**",
+        inline: true
+      },
+      {
+        name: "🛡️ إجراءات الموديريشن",
+        value:
+          "🔨 Bans: **" + (Number(session.banCount) || 0) + "**\n" +
+          "⏳ Timeouts: **" + (Number(session.timeoutCount) || 0) + "**",
+        inline: true
+      }
+    );
 
+  // Keep each category readable and independently bounded. A maximum of two
+  // fields per category keeps the whole report within Discord's embed limits.
   const sections = [
-    { name: "🟢 حضروا", items: attended, absentList: false },
-    { name: "🌴 الإجازة", items: vacation, absentList: false },
-    { name: "🔴 محضروش", items: absent, absentList: true }
+    { name: "🟢 قائمة الحضور", items: attended, kind: "attended", budget: 1400 },
+    { name: "🌴 قائمة الإجازات", items: vacation, kind: "vacation", budget: 1400 },
+    { name: "🔴 قائمة الغياب", items: absent, kind: "absent", budget: 1400 }
   ];
+
   for (const section of sections) {
-    const chunks = await formatRows(section.items, section.absentList);
-    chunks.forEach((value, index) => {
+    if (!section.items.length) {
+      embed.addFields({ name: section.name + " (0)", value: "لا يوجد", inline: false });
+      continue;
+    }
+
+    const rows = await Promise.all(section.items.map(async item => {
+      const member = await formatDiscordMemberLabel(item.discordId);
+      if (section.kind === "absent") {
+        return member + " — إجمالي الغياب: **" + (Number(item.absenceCount) || 0) + "**";
+      }
+      if (section.kind === "vacation") return member + " 🌴 إجازة";
+
+      const attendance = item.attendance || {};
+      const entered = attendance.firstClockInAt
+        ? " • دخول <t:" + Math.floor(attendance.firstClockInAt / 1000) + ":t>"
+        : "";
+      const exited = attendance.lastClockOutAt
+        ? " • خروج <t:" + Math.floor(attendance.lastClockOutAt / 1000) + ":t>"
+        : "";
+      return member +
+        " — **" + formatWorkDuration(item.workedMs) + "**" +
+        " • حضر " + (Number(item.attendanceCount) || 0) + " ستريم" +
+        entered + exited;
+    }));
+
+    let budget = section.budget;
+    let current = "";
+    let chunkIndex = 0;
+    let omitted = 0;
+    const flush = () => {
+      if (!current) return;
+      chunkIndex++;
       embed.addFields({
-        name: section.name + " (" + section.items.length + ")" + (index ? " • تكملة " + (index + 1) : ""),
-        value,
+        name: section.name + " (" + section.items.length + ")" + (chunkIndex > 1 ? " • تكملة " + chunkIndex : ""),
+        value: current,
         inline: false
       });
-    });
+      current = "";
+    };
+
+    for (const originalRow of rows) {
+      const row = originalRow.length > 360 ? originalRow.slice(0, 357) + "…" : originalRow;
+      const extra = row.length + (current ? 1 : 0);
+      if (extra > budget) {
+        omitted++;
+        continue;
+      }
+      if (current && current.length + 1 + row.length > 950) flush();
+      current = current ? current + "\n" + row : row;
+      budget -= extra;
+    }
+    flush();
+
+    if (omitted) {
+      const note = "… وتم اختصار " + omitted + " سجل.";
+      const lastField = embed.data.fields?.[embed.data.fields.length - 1];
+      if (lastField && lastField.value.length + note.length + 1 <= 1024) {
+        lastField.value += "\n" + note;
+      }
+    }
   }
 
-  embed.addFields(
-    { name: "🔨 Bans أثناء الستريم", value: String(Number(session.banCount) || 0), inline: true },
-    { name: "⏱️ Timeouts أثناء الستريم", value: String(Number(session.timeoutCount) || 0), inline: true },
-    { name: "👀 المشاهدون عند الإغلاق (آخر قراءة قبل الإغلاق)", value: session.lastViewers == null ? "غير متاح" : String(session.lastViewers), inline: true },
-    { name: "📈 أعلى عدد مشاهدين مرصود", value: String(Number(session.peakViewers) || 0), inline: true }
-  );
-  embed.setFooter({ text: "Elsisy • Stream attendance report" }).setTimestamp(new Date(endedAt));
+  embed.setFooter({ text: "Elsisy • Stream ID: " + String(session.streamId).slice(0, 80) })
+    .setTimestamp(new Date(endedAt));
   return embed;
 }
 async function finishStreamSession(endedAt = new Date().toISOString()) {
@@ -706,28 +749,30 @@ async function finishStreamSession(endedAt = new Date().toISOString()) {
 
     // Close any active shifts first so the final per-stream durations are persisted.
     await clockOutEveryone();
-    const results = [];
-    const expectedPeople = session.expected || [];
-    const vacationIds = await getVacationMemberIds(expectedPeople.map(person => person.discordId));
-    for (const person of expectedPeople) {
-      const isVacation = vacationIds.has(person.discordId);
-      const totalMs = await getMemberWorkMs(person.discordId);
-      const workedMs = Math.max(0, totalMs - (Number(person.baselineMs) || 0));
-      if (workedMs > 0) {
-        const countKey = "streamAttendanceCount_" + person.discordId;
-        const count = (Number(await db.get(countKey).catch(() => 0)) || 0) + 1;
-        // Persist the counter only after Discord accepts the final report.
-        results.push({ discordId: person.discordId, workedMs, attendanceCount: count, attendance: session.attendance?.[person.discordId] || {}, isVacation });
-      } else if (isVacation) {
-        // Members on vacation must appear in the vacation section and must
-        // never increase their absence count for this stream.
-        results.push({ discordId: person.discordId, workedMs: 0, isVacation: true });
-      } else {
-        const countKey = "streamAbsenceCount_" + person.discordId;
-        const count = (Number(await db.get(countKey).catch(() => 0)) || 0) + 1;
-        // Persist the counter only after Discord accepts the final report.
-        results.push({ discordId: person.discordId, workedMs: 0, absenceCount: count, isVacation: false });
+    const snapshotKey = "streamFinalization_" + String(session.streamId);
+    let results = await db.get(snapshotKey).catch(() => null);
+    if (!Array.isArray(results)) {
+      results = [];
+      const expectedPeople = session.expected || [];
+      const vacationIds = await getVacationMemberIds(expectedPeople.map(person => person.discordId));
+      for (const person of expectedPeople) {
+        const isVacation = vacationIds.has(person.discordId);
+        const totalMs = await getMemberWorkMs(person.discordId);
+        const workedMs = Math.max(0, totalMs - (Number(person.baselineMs) || 0));
+        if (workedMs > 0) {
+          const countKey = "streamAttendanceCount_" + person.discordId;
+          const count = (Number(await db.get(countKey).catch(() => 0)) || 0) + 1;
+          results.push({ discordId: person.discordId, workedMs, attendanceCount: count, attendance: session.attendance?.[person.discordId] || {}, isVacation });
+        } else if (isVacation) {
+          results.push({ discordId: person.discordId, workedMs: 0, isVacation: true });
+        } else {
+          const countKey = "streamAbsenceCount_" + person.discordId;
+          const count = (Number(await db.get(countKey).catch(() => 0)) || 0) + 1;
+          results.push({ discordId: person.discordId, workedMs: 0, absenceCount: count, isVacation: false });
+        }
       }
+      // Save the exact counts and durations before sending; retries reuse this snapshot.
+      await db.set(snapshotKey, results);
     }
 
     let channel;
@@ -741,11 +786,24 @@ async function finishStreamSession(endedAt = new Date().toISOString()) {
       throw new Error("STREAM_REPORT_CHANNEL_ID is inaccessible or not a text channel.");
     }
     const embed = await buildStreamReportEmbed(session, results, endedAt);
-    try {
-      await channel.send({ embeds: [embed], allowedMentions: { parse: [] } });
-    } catch (error) {
-      console.error("Stream report Discord send failed:", error.message);
-      throw error;
+    const streamMarker = "Stream ID: " + String(session.streamId).slice(0, 80);
+    const recentReports = await channel.messages.fetch({ limit: 100 }).catch(() => null);
+    const existingReport = recentReports
+      ? [...recentReports.values()].find(message =>
+          message.author?.id === client.user.id &&
+          message.embeds?.some(item => String(item.footer?.text || "").includes(streamMarker))
+        )
+      : null;
+
+    if (existingReport) {
+      console.log("Stream report already exists; skipping duplicate send:", session.streamId, existingReport.id);
+    } else {
+      try {
+        await channel.send({ embeds: [embed], allowedMentions: { parse: [] } });
+      } catch (error) {
+        console.error("Stream report Discord send failed:", error.message);
+        throw error;
+      }
     }
     // Commit attendance/absence counters only after the report was sent successfully.
     for (const result of results) {
@@ -757,7 +815,8 @@ async function finishStreamSession(endedAt = new Date().toISOString()) {
     }
     await db.set(reportKey, true);
     await db.delete("activeStreamSession");
-    console.log("Stream end report sent:", session.streamId);
+    await db.delete(snapshotKey).catch(() => {});
+    console.log(existingReport ? "Stream report reconciled without duplicate:" : "Stream end report sent:", session.streamId);
     return true;
   })().finally(() => { streamFinalizationPromise = null; });
   return streamFinalizationPromise;
