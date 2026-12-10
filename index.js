@@ -74,6 +74,7 @@ let kickAccessToken = null;
 let kickTokenExpiresAt = 0;
 let kickLive = false;
 let kickStatusKnown = false;
+let kickStatusError = null;
 let kickCheckPromise = null;
 let kickBroadcasterUserId = null;
 let currentLiveStreamData = null;
@@ -93,6 +94,7 @@ async function getKickAccessToken() {
   });
 
   const response = await fetch("https://id.kick.com/oauth/token", {
+    signal: AbortSignal.timeout(15000),
     method: "POST",
     headers: {
       "Content-Type": "application/x-www-form-urlencoded"
@@ -120,6 +122,7 @@ async function kickApiRequest(url, retry = true) {
   const token = await getKickAccessToken();
 
   const response = await fetch(url, {
+    signal: AbortSignal.timeout(15000),
     headers: {
       Authorization: "Bearer " + token,
       Accept: "application/json"
@@ -818,16 +821,17 @@ async function formatMemberList(userIds) {
 
 async function buildAttendanceEmbed(lists) {
   const statusText = !kickStatusKnown
-    ? "⚪ جاري التحقق من حالة اللايف..."
+    ? (kickStatusError ? "🟠 تعذر التحقق من حالة اللايف" : "⚪ جاري التحقق من حالة اللايف...")
     : kickLive
       ? "🟢 LIVE"
       : "🔴 OFFLINE";
 
   return new EmbedBuilder()
-    .setColor(kickLive && kickStatusKnown ? 0x2ecc71 : 0xe74c3c)
+    .setColor(!kickStatusKnown ? 0xf1c40f : kickLive ? 0x2ecc71 : 0xe74c3c)
     .setTitle("📋 Staff Attendance")
     .setDescription(
       statusText + "\n" +
+      (kickStatusError ? "السبب: " + String(kickStatusError).slice(0, 250) + "\n" : "") +
       "القناة: [" + KICK_USERNAME + "](https://kick.com/" + KICK_USERNAME + ")"
     )
     .addFields(
@@ -938,6 +942,7 @@ async function refreshKickStatus() {
       const previousLive = kickLive;
       const currentLive = await fetchKickLiveStatus();
 
+      kickStatusError = null;
       kickStatusKnown = true;
       kickLive = currentLive;
       if (currentLive) {
@@ -964,13 +969,17 @@ async function refreshKickStatus() {
 
       return currentLive;
     } catch (error) {
-      const shouldUpdateBoard = kickStatusKnown || kickLive;
-
       kickStatusKnown = false;
+      kickStatusError = error.name === "TimeoutError"
+        ? "Kick API اتأخر في الرد لأكتر من 15 ثانية."
+        : (error.message || "Unknown Kick API error");
+      console.error("Kick live status check failed:", kickStatusError);
 
-      if (shouldUpdateBoard) {
-        await updateBoard().catch(() => {});
-      }
+      // Always refresh the panel, including the first failed check, so it does not
+      // remain stuck on the generic checking message.
+      await updateBoard().catch(updateError => {
+        console.error("Could not display Kick status error on the panel:", updateError.message);
+      });
 
       throw error;
     } finally {
