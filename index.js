@@ -80,6 +80,9 @@ let kickCheckPromise = null;
 let kickBroadcasterUserId = null;
 let currentLiveStreamData = null;
 let streamFinalizationPromise = null;
+// Kick status webhooks are the fastest signal. Keep them authoritative briefly
+// while the public API catches up, then let polling reconcile normally.
+let kickWebhookStatusOverride = null;
 
 // ================= KICK API =================
 
@@ -360,6 +363,92 @@ async function sendModerationActionLog(payload, eventMessageId) {
   await channel.send({ embeds: [embed], allowedMentions: { parse: [] } });
 }
 
+async function handleKickLivestreamStatusEvent(payload) {
+  const startedAt = payload.started_at ? String(payload.started_at) : "";
+  const eventIsLive = payload.is_live === true;
+  const activeSession = await db.get("activeStreamSession").catch(() => null);
+  const currentStartedAt = String(currentLiveStreamData?.started_at || activeSession?.streamId || "");
+
+  // Ignore delayed events for an older stream. Kick uses the same started_at
+  // value in the start and end events, making it the session identity.
+  if (startedAt && currentStartedAt && startedAt !== currentStartedAt) {
+    const eventTime = Date.parse(startedAt);
+    const currentTime = Date.parse(currentStartedAt);
+    if (Number.isFinite(eventTime) && Number.isFinite(currentTime) && eventTime < currentTime) {
+      console.warn("Ignoring stale Kick stream event:", { eventIsLive, startedAt, currentStartedAt });
+      return { ignored: true, reason: "stale_stream_event" };
+    }
+  }
+
+  const previousLive = kickLive;
+  kickWebhookStatusOverride = {
+    isLive: eventIsLive,
+    startedAt: startedAt || null,
+    title: String(payload.title || "Kick Stream"),
+    receivedAt: Date.now()
+  };
+  kickStatusKnown = true;
+  kickStatusError = null;
+  kickLive = eventIsLive;
+
+  if (eventIsLive) {
+    currentLiveStreamData = {
+      started_at: startedAt || new Date().toISOString(),
+      title: String(payload.title || "Kick Stream"),
+      viewer_count: activeSession && String(activeSession.streamId) === startedAt
+        ? activeSession.lastViewers
+        : null
+    };
+
+    // Update the visible board before doing session bookkeeping.
+    await updateBoard(!previousLive
+      ? "<@&" + LIVE_ANNOUNCE_ROLE_ID + "> | <@&" + LIVE_ANNOUNCE_ROLE_ID_2 + ">"
+      : null);
+
+    await ensureStreamSession(currentLiveStreamData);
+    console.log("Kick stream start applied immediately:", currentLiveStreamData.started_at);
+    return { live: true, startedAt: currentLiveStreamData.started_at };
+  }
+
+  // An end event may belong to an older stream while a newer session is active.
+  const sessionToClose = await db.get("activeStreamSession").catch(() => null);
+  if (sessionToClose && startedAt && String(sessionToClose.streamId) !== startedAt) {
+    const sessionTime = Date.parse(String(sessionToClose.streamId));
+    const eventTime = Date.parse(startedAt);
+    if (Number.isFinite(sessionTime) && Number.isFinite(eventTime) && sessionTime > eventTime) {
+      console.warn("Ignoring old stream-end event; a newer session is active:", {
+        endedStreamId: startedAt,
+        activeStreamId: sessionToClose.streamId
+      });
+      // Restore the newer stream's live state; the stale end event must not
+      // change the board or finalize the active session.
+      kickLive = true;
+      kickWebhookStatusOverride = {
+        isLive: true,
+        startedAt: String(sessionToClose.streamId),
+        title: String(sessionToClose.title || "Kick Stream"),
+        receivedAt: Date.now()
+      };
+      currentLiveStreamData = {
+        started_at: String(sessionToClose.streamId),
+        title: String(sessionToClose.title || "Kick Stream"),
+        viewer_count: sessionToClose.lastViewers ?? null
+      };
+      await updateBoard();
+      return { ignored: true, reason: "older_stream_ended" };
+    }
+  }
+
+  currentLiveStreamData = null;
+  await updateBoard();
+  await clockOutEveryone();
+  if (sessionToClose && (!startedAt || String(sessionToClose.streamId) === startedAt)) {
+    await finishStreamSession(payload.ended_at || new Date().toISOString());
+  }
+  console.log("Kick stream end applied immediately:", startedAt || "unknown stream");
+  return { live: false, startedAt: startedAt || null };
+}
+
 async function processKickWebhook(req, rawBody) {
   if (!await verifyKickWebhook(req, rawBody)) throw Object.assign(new Error("Invalid Kick webhook signature."), { statusCode: 401 });
   const eventId = String(req.headers["kick-event-message-id"] || ""), eventType = String(req.headers["kick-event-type"] || "");
@@ -379,17 +468,13 @@ async function processKickWebhook(req, rawBody) {
   } else if (eventType === "moderation.banned") {
     await sendModerationActionLog(payload, eventId);
   } else if (eventType === "livestream.status.updated") {
-    // Kick webhooks can arrive late or out of order. Never create/finalize a
-    // session directly from the event payload: it may describe an older stream,
-    // and started_at may be absent. The public live-streams endpoint is the
-    // source of truth for the currently active stream and its real stream ID.
-    console.log("Kick livestream webhook received; verifying current channel state:", {
+    console.log("Kick livestream status webhook received:", {
       isLive: Boolean(payload.is_live),
       startedAt: payload.started_at || null,
       endedAt: payload.ended_at || null,
       eventId: eventId || null
     });
-    await refreshKickStatus();
+    await handleKickLivestreamStatusEvent(payload);
   }
   if (eventId) await db.set("kickWebhookSeen_" + eventId, true);
   return { processed: true, eventType };
@@ -1025,7 +1110,19 @@ async function refreshKickStatus() {
     try {
       const previousKnown = kickStatusKnown;
       const previousLive = kickLive;
-      const currentLive = await fetchKickLiveStatus();
+      let currentLive = await fetchKickLiveStatus();
+      const webhookOverrideIsFresh = kickWebhookStatusOverride &&
+        Date.now() - kickWebhookStatusOverride.receivedAt < 30000;
+      if (webhookOverrideIsFresh) {
+        currentLive = kickWebhookStatusOverride.isLive;
+        if (currentLive && !currentLiveStreamData) {
+          currentLiveStreamData = {
+            started_at: kickWebhookStatusOverride.startedAt || new Date().toISOString(),
+            title: kickWebhookStatusOverride.title || "Kick Stream",
+            viewer_count: null
+          };
+        }
+      }
 
       kickStatusError = null;
       kickStatusKnown = true;
@@ -1091,28 +1188,39 @@ async function createOrUpdatePanel() {
   }
 
   const savedMessageId = await db.get("panelMessage");
+  const recentMessages = await channel.messages.fetch({ limit: 100 });
+  const botPanels = [...recentMessages.values()]
+    .filter(message =>
+      message.author?.id === client.user.id &&
+      message.embeds?.some(embed => embed.title === "📋 Staff Attendance")
+    )
+    .sort((a, b) => b.createdTimestamp - a.createdTimestamp);
 
-  if (savedMessageId) {
-    try {
-      statusMessage = await channel.messages.fetch(savedMessageId);
-      await updateBoard();
-      console.log("Attendance panel updated.");
-      return;
-    } catch {
-      console.log("Saved panel was not found. Creating a new one.");
-    }
+  // Prefer the saved canonical message; otherwise keep the newest existing panel.
+  let canonical = botPanels.find(message => message.id === savedMessageId) || botPanels[0] || null;
+  for (const duplicate of botPanels) {
+    if (canonical && duplicate.id === canonical.id) continue;
+    await duplicate.delete().catch(error => {
+      console.warn("Could not remove duplicate attendance panel:", duplicate.id, error.message);
+    });
+  }
+
+  if (canonical) {
+    statusMessage = canonical;
+    await db.set("panelMessage", canonical.id);
+    await updateBoard();
+    console.log("Single canonical attendance panel restored:", canonical.id);
+    return;
   }
 
   const lists = await getAttendanceLists();
-
   statusMessage = await channel.send({
     embeds: [await buildAttendanceEmbed(lists)],
     components: [buildButtons()],
     allowedMentions: { parse: [] }
   });
-
   await db.set("panelMessage", statusMessage.id);
-  console.log("Attendance panel created.");
+  console.log("Attendance panel created:", statusMessage.id);
 }
 
 function parseWorkDuration(input) {
