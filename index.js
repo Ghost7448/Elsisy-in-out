@@ -514,6 +514,7 @@ async function buildStreamReportEmbed(session, results, endedAt) {
   const attended = results.filter(item => item.workedMs > 0);
   const absent = results.filter(item => !item.isVacation && item.workedMs <= 0);
 
+  let reportRowsBudget = 4700;
   const formatRows = async (items, absentList = false) => {
     if (!items.length) return ["لا يوجد"];
     const rows = await Promise.all(items.map(async item => {
@@ -533,18 +534,34 @@ async function buildStreamReportEmbed(session, results, endedAt) {
     // boundaries so long attendance lists never invalidate the whole report.
     const chunks = [];
     let current = "";
+    let omitted = 0;
     for (const row of rows) {
       const safeRow = row.length > 900 ? row.slice(0, 897) + "…" : row;
       const candidate = current ? current + "\n" + safeRow : safeRow;
+      const extraLength = safeRow.length + (current ? 1 : 0);
+      if (extraLength > reportRowsBudget) {
+        omitted++;
+        continue;
+      }
       if (candidate.length > 950 && current) {
         chunks.push(current);
         current = safeRow;
       } else {
         current = candidate;
       }
+      reportRowsBudget -= extraLength;
     }
     if (current) chunks.push(current);
-    return chunks;
+    if (omitted) {
+      const note = "… وتم اختصار " + omitted + " سجل لتوافق حدود Discord.";
+      if (chunks.length && chunks[chunks.length - 1].length + note.length + 1 <= 950) {
+        chunks[chunks.length - 1] += "\n" + note;
+      } else if (reportRowsBudget >= note.length) {
+        chunks.push(note);
+        reportRowsBudget -= note.length;
+      }
+    }
+    return chunks.length ? chunks : ["تم اختصار باقي السجلات لتوافق حدود Discord."];
   };
 
   const duration = Math.max(0, new Date(endedAt).getTime() - new Date(session.startedAt).getTime());
@@ -1017,13 +1034,16 @@ async function refreshKickStatus() {
         }
       }
 
-      const wentLive=currentLive&&previousKnown&&!previousLive;
-      const changed=!previousKnown||previousLive!==currentLive;
-      if(changed){
-        // Keep the role mention and attendance embed together in one message.
-        await updateBoard(wentLive ? "<@&" + LIVE_ANNOUNCE_ROLE_ID + "> | <@&" + LIVE_ANNOUNCE_ROLE_ID_2 + ">" : null);
-      }
-      if(!currentLive){const closed=await clockOutEveryone();if(closed)await updateBoard();}
+      const wentLive = currentLive && previousKnown && !previousLive;
+      const changed = !previousKnown || previousLive !== currentLive;
+      if (!currentLive) await clockOutEveryone();
+
+      // Refresh the attendance embed on every successful poll so its LIVE/OFFLINE
+      // state and updated timestamp do not remain visually frozen.
+      const announcement = changed && wentLive
+        ? "<@&" + LIVE_ANNOUNCE_ROLE_ID + "> | <@&" + LIVE_ANNOUNCE_ROLE_ID_2 + ">"
+        : null;
+      await updateBoard(announcement);
 
       return currentLive;
     } catch (error) {
