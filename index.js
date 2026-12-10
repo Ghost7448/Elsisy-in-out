@@ -862,11 +862,15 @@ async function getAttendanceLists() {
     off: [],
     break: []
   };
+  const hiddenUsers = new Set(all
+    .filter(item => item.id.startsWith("attendanceHidden_") && item.value === true)
+    .map(item => item.id.slice("attendanceHidden_".length)));
 
   for (const item of all) {
     if (!item.id.startsWith("status_")) continue;
 
     const userId = item.id.slice("status_".length);
+    if (hiddenUsers.has(userId)) continue;
 
     if (item.value === "working") {
       lists.working.push(userId);
@@ -893,6 +897,9 @@ function formatDuration(ms) {
 }
 async function getLeaderboardEntries() {
   const all=await db.all(), totals=new Map(), statuses=new Map(), starts=new Map(), breaks=new Map();
+  const hiddenUsers = new Set(all
+    .filter(x => x.id.startsWith("leaderboardHidden_") && x.value === true)
+    .map(x => x.id.slice("leaderboardHidden_".length)));
   for(const x of all){
     if(x.id.startsWith("totalWorkMs_")) totals.set(x.id.slice(12),Number(x.value)||0);
     else if(x.id.startsWith("status_")) statuses.set(x.id.slice(7),x.value);
@@ -900,7 +907,7 @@ async function getLeaderboardEntries() {
     else if(x.id.startsWith("breakStart_")) breaks.set(x.id.slice(11),Number(x.value)||0);
   }
   const ids=new Set([...totals.keys(),...statuses.keys()]), now=Date.now(), entries=[];
-  for(const userId of ids){let ms=totals.get(userId)||0, st=starts.get(userId)||0, status=statuses.get(userId);
+  for(const userId of ids){if(hiddenUsers.has(userId))continue;let ms=totals.get(userId)||0, st=starts.get(userId)||0, status=statuses.get(userId);
     if(status==="working"&&st) ms+=Math.max(0,now-st);
     else if(status==="break"&&st) ms+=Math.max(0,(breaks.get(userId)||now)-st);
     if(ms>0)entries.push({userId,milliseconds:ms});
@@ -1371,7 +1378,117 @@ function formatWorkDuration(ms) {
   const seconds = Math.floor(Math.max(0, ms) / 1000);
   const days = Math.floor(seconds / 86400), hours = Math.floor((seconds % 86400) / 3600), minutes = Math.floor((seconds % 3600) / 60);
   return [days ? days + " يوم" : "", hours ? hours + " ساعة" : "", minutes ? minutes + " دقيقة" : ""].filter(Boolean).join(" ") || "أقل من دقيقة";
-}async function handleStaffCommand(interaction) {
+}
+async function handleAdminRemovalCommand(interaction) {
+  const name = interaction.commandName;
+  const member = interaction.options.getUser("member", true);
+  const userId = member.id;
+
+  if (!interaction.memberPermissions?.has(PermissionFlagsBits.ManageGuild)) {
+    await interaction.reply({ content: "❌ الأمر ده محتاج صلاحية Manage Server.", ephemeral: true });
+    return true;
+  }
+
+  await interaction.deferReply({ ephemeral: true });
+
+  if (name === "removeleaderboard" || name === "restoreleaderboard") {
+    const key = "leaderboardHidden_" + userId;
+    if (name === "removeleaderboard") {
+      if (await db.get(key)) {
+        await interaction.editReply("ℹ️ العضو " + await formatDiscordMemberLabel(userId) + " مستبعد بالفعل من الـ Leaderboard.");
+        return true;
+      }
+      await db.set(key, true);
+    } else {
+      if (!(await db.get(key))) {
+        await interaction.editReply("ℹ️ العضو مش مستبعد من الـ Leaderboard.");
+        return true;
+      }
+      await db.delete(key);
+    }
+    await refreshLeaderboardMessages().catch(error => console.error("Leaderboard refresh after visibility change failed:", error));
+    await interaction.editReply(
+      (name === "removeleaderboard" ? "✅ تم إخفاء " : "✅ تم إرجاع ") +
+      await formatDiscordMemberLabel(userId) + (name === "removeleaderboard" ? " من الـ Leaderboard. ساعات الحضور محفوظة." : " للـ Leaderboard.")
+    );
+    return true;
+  }
+
+  if (name === "removeattendance" || name === "restoreattendance") {
+    const key = "attendanceHidden_" + userId;
+    if (name === "removeattendance") {
+      if (await db.get(key)) {
+        await interaction.editReply("ℹ️ العضو مخفي بالفعل من لوحة IN/OUT.");
+        return true;
+      }
+      await db.set(key, true);
+    } else {
+      if (!(await db.get(key))) {
+        await interaction.editReply("ℹ️ العضو مش مخفي من لوحة IN/OUT.");
+        return true;
+      }
+      await db.delete(key);
+    }
+    await updateBoard();
+    await interaction.editReply(
+      (name === "removeattendance" ? "✅ تم إخفاء " : "✅ تم إظهار ") +
+      await formatDiscordMemberLabel(userId) +
+      (name === "removeattendance" ? " من لوحة الحضور. حالة الشيفت وساعات الحضور محفوظة." : " في لوحة الحضور.")
+    );
+    return true;
+  }
+
+  if (name === "unlinkkick") {
+    const username = await db.get("kickModeratorUsernameByDiscord_" + userId);
+    if (!username) {
+      await interaction.editReply("ℹ️ العضو ده مش مربوط بحساب Kick حاليًا.");
+      return true;
+    }
+
+    const normalized = normalizeKickUsername(username);
+    const kickId = await db.get("kickModeratorDiscord_" + userId);
+    const statsRecords = (await db.all()).filter(item =>
+      item.id.startsWith("moderationStats_") &&
+      normalizeKickUsername(item.value?.moderatorUsername) === normalized
+    );
+
+    await db.delete("kickModeratorByUsername_" + normalized);
+    await db.delete("kickModeratorUsernameByDiscord_" + userId);
+    await db.delete("kickModeratorDisplayUsername_" + userId);
+    await db.delete("kickModeratorRegistered_" + userId);
+    await db.delete("kickModeratorDiscord_" + userId);
+
+    // Keep every historical moderation counter and last action; only remove
+    // the Discord association from the preserved Kick statistics records.
+    for (const record of statsRecords) {
+      const stats = { ...(record.value || {}) };
+      delete stats.discordUserId;
+      await db.set(record.id, stats);
+    }
+    if (kickId) {
+      const statsKey = "moderationStats_" + String(kickId);
+      const stats = await db.get(statsKey);
+      if (stats) {
+        delete stats.discordUserId;
+        await db.set(statsKey, stats);
+      }
+    }
+
+    await updateBoard().catch(error => console.error("Attendance board refresh after Kick unlink failed:", error));
+    await refreshLeaderboardMessages().catch(error => console.error("Leaderboard refresh after Kick unlink failed:", error));
+    await interaction.editReply(
+      "✅ تم إلغاء تسجيل **" + safeLogText(username, 40) + "** وفك ربطه بحساب Discord " +
+      "<@" + userId + ">.
+ساعات الحضور والغيابات وإحصائيات الـ Moderation القديمة محفوظة ولم يتم حذفها."
+    );
+    console.log("Kick account unlinked without deleting history:", { moderatorId: interaction.user.id, discordId: userId, kickUsername: normalized });
+    return true;
+  }
+
+  return false;
+}
+
+async function handleStaffCommand(interaction) {
   const name = interaction.commandName;
   if (!["modstats", "time", "addtime", "removetime", "absence", "absences", "addabsence", "removeabsence", "removeallabsence"].includes(name)) return false;
   if (name === "absences" || (name === "absence" && !interaction.options.getUser("member"))) {
@@ -1810,6 +1927,16 @@ client.on(Events.InteractionCreate, async interaction => {
     }
   }
 
+  if (interaction.isChatInputCommand() && ["removeleaderboard", "restoreleaderboard", "removeattendance", "restoreattendance", "unlinkkick"].includes(interaction.commandName)) {
+    try { await handleAdminRemovalCommand(interaction); }
+    catch (error) {
+      console.error("Admin removal command failed:", error);
+      const reply = { content: "❌ حصل خطأ أثناء تنفيذ أمر الإدارة.", ephemeral: true };
+      if (interaction.deferred || interaction.replied) await interaction.followUp(reply).catch(() => {});
+      else await interaction.reply(reply).catch(() => {});
+    }
+    return;
+  }
   if (interaction.isChatInputCommand() && interaction.commandName === "users") {
     try {
       await interaction.deferReply({ ephemeral: true });
@@ -2074,6 +2201,11 @@ async function registerLeaderboardCommand(){
   const commands = [
     new SlashCommandBuilder().setName("leaderboard").setDescription("Show the full staff attendance leaderboard"),
     new SlashCommandBuilder().setName("users").setDescription("List all Discord users linked to Kick accounts"),
+    new SlashCommandBuilder().setName("removeleaderboard").setDescription("Hide a member from the attendance leaderboard").addUserOption(o => o.setName("member").setDescription("Member").setRequired(true)),
+    new SlashCommandBuilder().setName("restoreleaderboard").setDescription("Restore a member to the attendance leaderboard").addUserOption(o => o.setName("member").setDescription("Member").setRequired(true)),
+    new SlashCommandBuilder().setName("removeattendance").setDescription("Hide a member from the IN/OUT attendance panel").addUserOption(o => o.setName("member").setDescription("Member").setRequired(true)),
+    new SlashCommandBuilder().setName("restoreattendance").setDescription("Restore a member to the IN/OUT attendance panel").addUserOption(o => o.setName("member").setDescription("Member").setRequired(true)),
+    new SlashCommandBuilder().setName("unlinkkick").setDescription("Unlink a member's Kick account from Discord without deleting history").addUserOption(o => o.setName("member").setDescription("Member").setRequired(true)),
     new SlashCommandBuilder().setName("total").setDescription("Total moderation statistics").addSubcommand(sub => sub.setName("action").setDescription("Show total bans and timeouts for all Kick moderators")),
     new SlashCommandBuilder().setName("register").setDescription("Post the Kick moderator registration panel"),
     new SlashCommandBuilder().setName("modstats").setDescription("View a member's moderation statistics").addUserOption(o => o.setName("member").setDescription("Member to inspect").setRequired(true)),
