@@ -981,10 +981,10 @@ async function pruneOldLeaderboardTracking(keepMessageId = null) {
   }
 }
 
-async function refreshLeaderboardMessages() {
+async function refreshLeaderboardMessages(force = false) {
   if (!leaderboardMessages.size) return;
   const entries = await getLeaderboardEntries();
-  if (!entries.length) {
+  if (!entries.length && !force) {
     console.warn("Leaderboard auto-refresh skipped: no attendance data; current message preserved.");
     return;
   }
@@ -1406,7 +1406,7 @@ async function handleAdminRemovalCommand(interaction) {
       }
       await db.delete(key);
     }
-    await refreshLeaderboardMessages().catch(error => console.error("Leaderboard refresh after visibility change failed:", error));
+    await refreshLeaderboardMessages(true).catch(error => console.error("Leaderboard refresh after visibility change failed:", error));
     await interaction.editReply(
       (name === "removeleaderboard" ? "✅ تم إخفاء " : "✅ تم إرجاع ") +
       await formatDiscordMemberLabel(userId) + (name === "removeleaderboard" ? " من الـ Leaderboard. ساعات الحضور محفوظة." : " للـ Leaderboard.")
@@ -1475,7 +1475,8 @@ async function handleAdminRemovalCommand(interaction) {
     }
 
     await updateBoard().catch(error => console.error("Attendance board refresh after Kick unlink failed:", error));
-    await refreshLeaderboardMessages().catch(error => console.error("Leaderboard refresh after Kick unlink failed:", error));
+    await refreshLeaderboardMessages(true).catch(error => console.error("Leaderboard refresh after Kick unlink failed:", error));
+    await refreshTotalActionMessages().catch(error => console.error("Total Action refresh after Kick unlink failed:", error));
     await interaction.editReply(
       "✅ تم إلغاء تسجيل **" + safeLogText(username, 40) + "** وفك ربطه بحساب Discord " +
       "<@" + userId + ">.
