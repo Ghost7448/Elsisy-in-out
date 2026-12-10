@@ -787,13 +787,13 @@ async function finishStreamSession(endedAt = new Date().toISOString()) {
     }
     const embed = await buildStreamReportEmbed(session, results, endedAt);
     const streamMarker = "Stream ID: " + String(session.streamId).slice(0, 80);
-    const recentReports = await channel.messages.fetch({ limit: 100 }).catch(() => null);
-    const existingReport = recentReports
-      ? [...recentReports.values()].find(message =>
-          message.author?.id === client.user.id &&
-          message.embeds?.some(item => String(item.footer?.text || "").includes(streamMarker))
-        )
-      : null;
+    // Reading recent history is required for duplicate protection. If it fails,
+    // stop and retry later instead of risking a second report message.
+    const recentReports = await channel.messages.fetch({ limit: 100 });
+    const existingReport = [...recentReports.values()].find(message =>
+      message.author?.id === client.user.id &&
+      message.embeds?.some(item => String(item.footer?.text || "").includes(streamMarker))
+    ) || null;
 
     if (existingReport) {
       console.log("Stream report already exists; skipping duplicate send:", session.streamId, existingReport.id);
