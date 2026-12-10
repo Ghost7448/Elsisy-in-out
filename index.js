@@ -1844,7 +1844,7 @@ client.on(Events.InteractionCreate, async interaction => {
     await interaction.showModal(modal);
     return;
   }
-  if (interaction.isChatInputCommand() && ["modstats", "time", "addtime", "removetime", "absence", "absences", "addabsence", "removeabsence"].includes(interaction.commandName)) {
+  if (interaction.isChatInputCommand() && ["modstats", "time", "addtime", "removetime", "absence", "absences", "addabsence", "removeabsence", "removeallabsence"].includes(interaction.commandName)) {
     try { await handleStaffCommand(interaction); }
     catch (error) {
       console.error("Staff command failed:", error);
