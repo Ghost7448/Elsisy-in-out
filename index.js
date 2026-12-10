@@ -401,9 +401,11 @@ async function handleKickLivestreamStatusEvent(payload) {
 
     // Start the visible panel refresh immediately; session bookkeeping continues
     // in parallel so a slow database read cannot hold up the LIVE indicator.
-    updateBoard(!previousLive
-      ? "<@&" + LIVE_ANNOUNCE_ROLE_ID + "> | <@&" + LIVE_ANNOUNCE_ROLE_ID_2 + ">"
-      : null).catch(error => console.error("Live-start panel update failed:", error.message));
+    updateBoardStatusFast().catch(error => console.error("Live-start panel update failed:", error.message));
+    if (!previousLive) {
+      const announcement = "<@&" + LIVE_ANNOUNCE_ROLE_ID + "> | <@&" + LIVE_ANNOUNCE_ROLE_ID_2 + ">";
+      updateBoard(announcement).catch(error => console.error("Live-start full panel refresh failed:", error.message));
+    }
     await ensureStreamSession(currentLiveStreamData);
     console.log("Kick stream start applied immediately:", currentLiveStreamData.started_at);
     return { live: true, startedAt: currentLiveStreamData.started_at };
@@ -448,7 +450,10 @@ async function handleKickLivestreamStatusEvent(payload) {
   }
 
   currentLiveStreamData = null;
-  updateBoard().catch(error => console.error("Live-end panel update failed:", error.message));
+  // Change LIVE/OFFLINE and disable attendance buttons without waiting for DB reads or member lookups.
+  updateBoardStatusFast().catch(error => console.error("Live-end fast panel update failed:", error.message));
+  // Refresh the member lists separately after the immediate status edit.
+  updateBoard().catch(error => console.error("Live-end full panel refresh failed:", error.message));
   const matchingSession = await db.get("activeStreamSession").catch(() => null);
   if (matchingSession && (!startedAt || String(matchingSession.streamId) === startedAt)) {
     // finishStreamSession closes active shifts itself; do not clock everyone out twice.
@@ -1140,6 +1145,41 @@ async function updateBoard(announcement = null) {
   } catch (error) {
     console.error("Could not update the attendance panel; it will be recreated:", error.message);
     statusMessage = null;
+    throw error;
+  }
+}
+
+async function updateBoardStatusFast() {
+  if (!statusMessage) return;
+  const startedAt = Date.now();
+  const statusText = !kickStatusKnown
+    ? (kickStatusError ? "🟠 تعذر التحقق من حالة اللايف" : "⚪ جاري التحقق من حالة اللايف...")
+    : kickLive ? "🟢 LIVE" : "🔴 OFFLINE";
+  const description = statusText + "\n" +
+    (kickStatusError ? "السبب: " + String(kickStatusError).slice(0, 250) + "\n" : "") +
+    "القناة: [" + KICK_USERNAME + "](https://kick.com/" + KICK_USERNAME + ")";
+  try {
+    const embed = statusMessage.embeds?.[0]
+      ? EmbedBuilder.from(statusMessage.embeds[0])
+      : await buildAttendanceEmbed({ working: [], off: [], break: [] });
+    embed
+      .setColor(!kickStatusKnown ? 0xf1c40f : kickLive ? 0x2ecc71 : 0xe74c3c)
+      .setDescription(description)
+      .setTimestamp();
+    await statusMessage.edit({
+      embeds: [embed],
+      components: [buildButtons()],
+      allowedMentions: { parse: [] }
+    });
+    console.log("Attendance panel status-only update completed:", {
+      status: kickLive ? "LIVE" : "OFFLINE",
+      durationMs: Date.now() - startedAt
+    });
+  } catch (error) {
+    console.error("Fast attendance status update failed:", {
+      message: error.message,
+      durationMs: Date.now() - startedAt
+    });
     throw error;
   }
 }
