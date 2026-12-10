@@ -848,19 +848,20 @@ async function finishStreamSession(endedAt = new Date().toISOString()) {
         const isVacation = vacationIds.has(person.discordId);
         const totalMs = await getMemberWorkMs(person.discordId);
         const workedMs = Math.max(0, totalMs - (Number(person.baselineMs) || 0));
-        if (workedMs > 0) {
+        const attendance = session.attendance?.[person.discordId] || {};
+        if (workedMs > 0 || attendance.firstClockInAt) {
           return {
             discordId: person.discordId,
             workedMs,
-            attendance: session.attendance?.[person.discordId] || {},
+            attendance,
             isVacation
           };
         }
-        if (isVacation) return { discordId: person.discordId, workedMs: 0, isVacation: true };
-        return { discordId: person.discordId, workedMs: 0, isVacation: false };
+        if (isVacation) return { discordId: person.discordId, workedMs: 0, attendance, isVacation: true };
+        return { discordId: person.discordId, workedMs: 0, attendance, isVacation: false };
       }));
       results = await Promise.all(computed.map(async item => {
-        if (item.workedMs > 0) {
+        if (item.workedMs > 0 || item.attendance?.firstClockInAt) {
           const countKey = "streamAttendanceCount_" + item.discordId;
           const count = (Number(await db.get(countKey).catch(() => 0)) || 0) + 1;
           return { ...item, attendanceCount: count };
@@ -2245,7 +2246,8 @@ client.on(Events.InteractionCreate, async interaction => {
       if(status==="working")return interaction.editReply({embeds:[responseEmbed("⚠️ أنت مسجل بالفعل","أنت داخل الشيفت بالفعل.",0xf1c40f)]});
       if(status==="break"){
         const bs=Number(await db.get("breakStart_"+userId))||now,ss=Number(await db.get("shiftStart_"+userId))||now;
-        await db.set("shiftStart_"+userId,ss+Math.max(0,now-bs));await db.set("status_"+userId,"working");await db.delete("breakStart_"+userId);await recordStreamAttendanceEvent(userId,"in",now);await updateBoard();
+        await finishStreamBreakEvent(userId,now,"manual_resume");
+        await db.set("shiftStart_"+userId,ss+Math.max(0,now-bs));await db.set("status_"+userId,"working");await db.delete("breakStart_"+userId);await db.delete("breakDeadline_"+userId);await recordStreamAttendanceEvent(userId,"in",now);await updateBoard();
         return interaction.editReply({embeds:[responseEmbed("▶️ رجعت للشيفت","تم إنهاء الـ Break واستكمال وقت الشغل.",0x2ecc71)]});
       }
       await db.set("status_" + userId, "working");
