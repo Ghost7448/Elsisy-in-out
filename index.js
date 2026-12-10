@@ -629,7 +629,7 @@ async function finishStreamSession(endedAt = new Date().toISOString()) {
       if (workedMs > 0) {
         const countKey = "streamAttendanceCount_" + person.discordId;
         const count = (Number(await db.get(countKey).catch(() => 0)) || 0) + 1;
-        await db.set(countKey, count);
+        // Persist the counter only after Discord accepts the final report.
         results.push({ discordId: person.discordId, workedMs, attendanceCount: count, attendance: session.attendance?.[person.discordId] || {}, isVacation });
       } else if (isVacation) {
         // Members on vacation must appear in the vacation section and must
@@ -638,7 +638,7 @@ async function finishStreamSession(endedAt = new Date().toISOString()) {
       } else {
         const countKey = "streamAbsenceCount_" + person.discordId;
         const count = (Number(await db.get(countKey).catch(() => 0)) || 0) + 1;
-        await db.set(countKey, count);
+        // Persist the counter only after Discord accepts the final report.
         results.push({ discordId: person.discordId, workedMs: 0, absenceCount: count, isVacation: false });
       }
     }
@@ -659,6 +659,14 @@ async function finishStreamSession(endedAt = new Date().toISOString()) {
     } catch (error) {
       console.error("Stream report Discord send failed:", error.message);
       throw error;
+    }
+    // Commit attendance/absence counters only after the report was sent successfully.
+    for (const result of results) {
+      if (result.attendanceCount != null) {
+        await db.set("streamAttendanceCount_" + result.discordId, result.attendanceCount);
+      } else if (result.absenceCount != null) {
+        await db.set("streamAbsenceCount_" + result.discordId, result.absenceCount);
+      }
     }
     await db.set(reportKey, true);
     await db.delete("activeStreamSession");
