@@ -18,6 +18,7 @@ const {
 const db = require("./database");
 const http = require("node:http");
 const crypto = require("node:crypto");
+const util = require("node:util");
 
 // ================= CONFIG =================
 
@@ -119,15 +120,27 @@ async function getKickAccessToken() {
 }
 
 async function kickApiRequest(url, retry = true) {
-  const token = await getKickAccessToken();
+  let token;
+  try {
+    token = await getKickAccessToken();
+  } catch (error) {
+    throw new Error("Kick OAuth token request failed: " + (error.message || String(error)), { cause: error });
+  }
 
-  const response = await fetch(url, {
-    signal: AbortSignal.timeout(15000),
-    headers: {
-      Authorization: "Bearer " + token,
-      Accept: "application/json"
-    }
-  });
+  let response;
+  try {
+    response = await fetch(url, {
+      signal: AbortSignal.timeout(15000),
+      headers: {
+        Authorization: "Bearer " + token,
+        Accept: "application/json"
+      }
+    });
+  } catch (error) {
+    let requestPath = url;
+    try { requestPath = new URL(url).pathname; } catch {}
+    throw new Error("Kick API network request failed at " + requestPath + ": " + (error.message || String(error)), { cause: error });
+  }
 
   if (response.status === 401 && retry) {
     kickAccessToken = null;
@@ -933,23 +946,15 @@ async function clockOutEveryone() {
 
 // ================= LIVE STATUS =================
 
-function describeKickError(error, depth = 0) {
+function describeKickError(error) {
   if (!error) return "Unknown error";
-  const parts = [];
-  const prefix = "  ".repeat(depth);
-  parts.push(prefix + (error.name || "Error") + ": " + (error.message || String(error)));
-  if (error.code) parts.push(prefix + "code: " + error.code);
-  if (error.cause && depth < 4) {
-    parts.push(prefix + "cause:");
-    parts.push(describeKickError(error.cause, depth + 1));
-  }
-  if (Array.isArray(error.errors) && depth < 4) {
-    parts.push(prefix + "nested errors:");
-    for (const nested of error.errors.slice(0, 8)) {
-      parts.push(describeKickError(nested, depth + 1));
-    }
-  }
-  return parts.join("\\n");
+  return util.inspect(error, {
+    depth: 10,
+    colors: false,
+    showHidden: true,
+    maxArrayLength: 30,
+    breakLength: 120
+  });
 }
 
 async function refreshKickStatus() {
