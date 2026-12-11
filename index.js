@@ -71,7 +71,7 @@ if (!KICK_USERNAME || !KICK_CLIENT_ID || !KICK_CLIENT_SECRET) {
 // ================= CLIENT =================
 
 const client = new Client({
-  intents: [GatewayIntentBits.Guilds]
+  intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMembers]
 });
 
 let statusMessage = null;
@@ -614,6 +614,7 @@ async function ensureStreamSession(stream) {
     expected,
     attendance,
     breaks: {},
+    vacations: {},
     peakViewers: stream.viewer_count == null ? 0 : Number(stream.viewer_count),
     lastViewers: stream.viewer_count == null ? null : Number(stream.viewer_count),
     banCount: 0,
@@ -660,7 +661,7 @@ async function getVacationMemberIds(discordIds) {
 }
 
 async function buildStreamReportEmbed(session, results, endedAt) {
-  const vacation = results.filter(item => item.isVacation && item.workedMs <= 0);
+  const vacation = results.filter(item => item.isVacation);
   const attended = results.filter(item => item.workedMs > 0 || item.attendance?.firstClockInAt);
   const vacationTotal = results.filter(item => item.isVacation).length;
   const absent = results.filter(item => !item.isVacation && item.workedMs <= 0 && !item.attendance?.firstClockInAt);
@@ -850,7 +851,7 @@ async function finishStreamSession(endedAt = new Date().toISOString()) {
       const expectedPeople = session.expected || [];
       const vacationIds = await getVacationMemberIds(expectedPeople.map(person => person.discordId));
       const computed = await Promise.all(expectedPeople.map(async person => {
-        const isVacation = vacationIds.has(person.discordId);
+        const isVacation = vacationIds.has(person.discordId) || Boolean(session.vacations?.[person.discordId]);
         const totalMs = await getMemberWorkMs(person.discordId);
         const workedMs = Math.max(0, totalMs - (Number(person.baselineMs) || 0));
         const attendance = session.attendance?.[person.discordId] || {};
@@ -2090,6 +2091,34 @@ function responseEmbed(title, description, color) {
     .setDescription(description)
     .setTimestamp();
 }
+
+// Track vacation-role grants during a live stream. A later role removal must not
+// erase the fact that the moderator was on vacation during this stream.
+client.on(Events.GuildMemberUpdate, async (oldMember, newMember) => {
+  try {
+    const hadVacationRole = oldMember.roles.cache.has(VACATION_ROLE_ID);
+    const hasVacationRole = newMember.roles.cache.has(VACATION_ROLE_ID);
+    if (hadVacationRole || !hasVacationRole) return;
+
+    const session = await db.get("activeStreamSession").catch(() => null);
+    if (!session) return;
+    const discordId = String(newMember.id);
+    const expected = (session.expected || []).some(person => String(person.discordId) === discordId);
+    if (!expected) return;
+
+    session.vacations = session.vacations || {};
+    if (!session.vacations[discordId]) {
+      session.vacations[discordId] = {
+        grantedAt: Date.now(),
+        roleId: VACATION_ROLE_ID
+      };
+      await db.set("activeStreamSession", session);
+      console.log("Vacation role granted during active stream:", discordId, session.streamId);
+    }
+  } catch (error) {
+    console.error("Could not track mid-stream vacation role:", error);
+  }
+});
 
 client.on(Events.InteractionCreate, async interaction => {
   // All slash commands are restricted to the configured staff role.
