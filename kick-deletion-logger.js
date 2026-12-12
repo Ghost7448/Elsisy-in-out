@@ -95,7 +95,14 @@ async function handleKickEvent(raw) {
   const publication = envelope?.push?.pub?.data ?? envelope?.pub?.data ?? envelope?.data ?? envelope;
   const decoded = parseJson(publication);
   const eventName = String(decoded?.event || decoded?.type || decoded?.name || "");
-  const data = decoded?.data || decoded;
+  // Kick realtime publications can wrap the actual payload in a JSON string.
+  // Decode nested data before looking for message.id.
+  let data = decoded?.data ?? decoded;
+  for (let depth = 0; depth < 4; depth++) {
+    const parsed = parseJson(data);
+    if (parsed === data) break;
+    data = parsed;
+  }
   const message = data?.message || data?.deletedMessage || data?.deleted_message || data;
   if (/ChatMessageEvent|ChatMessageSentEvent/i.test(eventName)) {
     const id = message?.id || data?.id;
@@ -109,7 +116,14 @@ async function handleKickEvent(raw) {
     return;
   }
   if (/MessageDeletedEvent|ChatMessageDeletedEvent/i.test(eventName)) {
-    const messageId = data?.message?.id || data?.message_id || data?.deletedMessage?.id || data?.deleted_message?.id || data?.id;
+    const messageId =
+      data?.message?.id ||
+      data?.messageId ||
+      data?.message_id ||
+      data?.deletedMessage?.id ||
+      data?.deleted_message?.id ||
+      // Some Kick payload variants put the deleted message itself at the root.
+      (data?.message ? null : data?.id);
     if (!messageId) {
       console.warn("Kick deletion event received without a message id:", JSON.stringify(data).slice(0, 500));
       return;
