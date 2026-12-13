@@ -2531,6 +2531,17 @@ client.once(Events.ClientReady, async readyClient => {
 
   startKickWebhookServer();
 
+  // Create or restore the IN/OUT attendance panel immediately after database startup.
+  // Do this before leaderboard restoration and slash-command registration so those
+  // operations cannot prevent the attendance panel from appearing.
+  console.log("Starting attendance panel restore...");
+  try {
+    await createOrUpdatePanel();
+  } catch (error) {
+    console.error("Attendance panel could not be created yet:", error);
+    console.error("The bot will retry creating the panel automatically.");
+  }
+
   // Restore the single canonical leaderboard before starting timers.
   try {
     await restoreLeaderboardMessages();
@@ -2544,13 +2555,6 @@ client.once(Events.ClientReady, async readyClient => {
     await refreshKickStatus();
   } catch (error) {
     console.error("Initial Kick status check failed:", error.message);
-  }
-
-  try {
-    await createOrUpdatePanel();
-  } catch (error) {
-    console.error("Attendance panel could not be created yet:", error.message);
-    console.error("The bot will retry creating the panel automatically.");
   }
 
   setInterval(async()=>{
