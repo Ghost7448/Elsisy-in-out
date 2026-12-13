@@ -1187,35 +1187,26 @@ async function buildAttendanceContainer(lists, announcement = null) {
     )
     .addTextDisplayComponents(
       new TextDisplayBuilder().setContent(
-        "### 🟢 IN (" + lists.working.length + ")\n" +
+        "### 🟢 IN (" + lists.working.length + ")\\n" +
         await formatMemberList(lists.working)
       )
     )
-    .addSeparatorComponents(
-      new SeparatorBuilder().setSpacing(SeparatorSpacingSize.Small)
-    )
     .addTextDisplayComponents(
       new TextDisplayBuilder().setContent(
-        "### 🔴 OUT (" + lists.off.length + ")\n" +
+        "### 🔴 OUT (" + lists.off.length + ")\\n" +
         await formatMemberList(lists.off)
       )
     )
-    .addSeparatorComponents(
-      new SeparatorBuilder().setSpacing(SeparatorSpacingSize.Small)
-    )
     .addTextDisplayComponents(
       new TextDisplayBuilder().setContent(
-        "### 🟡 BREAK (" + lists.break.length + ")\n" +
+        "### 🟡 BREAK (" + lists.break.length + ")\\n" +
         await formatMemberList(lists.break)
       )
     )
     .addSeparatorComponents(
       new SeparatorBuilder().setSpacing(SeparatorSpacingSize.Small)
     )
-    .addActionRowComponents(buildButtons())
-    .addTextDisplayComponents(
-      new TextDisplayBuilder().setContent("-# Attendance updates automatically")
-    );
+    .addActionRowComponents(buildButtons());
 
   return container;
 }
