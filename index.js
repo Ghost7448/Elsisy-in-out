@@ -1538,6 +1538,17 @@ async function createOrUpdatePanel() {
 
   // Fall back to the newest legacy Embed panel when no saved message is available.
   canonical = canonical || botPanels[0] || null;
+
+  // Recreate legacy messages: an existing Embed panel must be replaced by a
+  // newly sent Components V2 message for its buttons to live inside the Container.
+  const hasV2Container = canonical?.components?.some(component => component.type === 17);
+  if (canonical && !hasV2Container) {
+    await canonical.delete().catch(error => {
+      console.warn("Could not replace legacy attendance panel:", canonical.id, error.message);
+    });
+    canonical = null;
+  }
+
   for (const duplicate of botPanels) {
     if (canonical && duplicate.id === canonical.id) continue;
     await duplicate.delete().catch(error => {
