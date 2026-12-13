@@ -1517,26 +1517,32 @@ async function createOrUpdatePanel() {
   const savedMessageId = await db.get("panelMessage");
   let canonical = null;
 
-  // First fetch the saved panel directly. This supports both the old Embed panel
-  // and the new Components V2 container panel.
+  // Recognize both the legacy Embed and the Components V2 attendance Container.
+  const isAttendancePanel = message => {
+    if (!message || message.author?.id !== client.user.id) return false;
+    if (message.embeds?.some(embed => embed.title === "📋 Staff Attendance")) return true;
+    return (message.components || []).some(component =>
+      component.type === 17 &&
+      JSON.stringify(component.toJSON ? component.toJSON() : component).includes("Staff Attendance")
+    );
+  };
+
+  // Prefer the saved message ID, but verify that it is actually our attendance panel.
   if (savedMessageId) {
     try {
-      canonical = await channel.messages.fetch(String(savedMessageId));
-      if (canonical.author?.id !== client.user.id) canonical = null;
+      const savedMessage = await channel.messages.fetch(String(savedMessageId));
+      if (isAttendancePanel(savedMessage)) canonical = savedMessage;
     } catch (error) {
       if (Number(error.code) !== 10008) throw error;
     }
   }
 
+  // Search recent history as a recovery path if the database key is missing or stale.
   const recentMessages = await channel.messages.fetch({ limit: 100 });
   const botPanels = [...recentMessages.values()]
-    .filter(message =>
-      message.author?.id === client.user.id &&
-      message.embeds?.some(embed => embed.title === "📋 Staff Attendance")
-    )
+    .filter(isAttendancePanel)
     .sort((a, b) => b.createdTimestamp - a.createdTimestamp);
 
-  // Fall back to the newest legacy Embed panel when no saved message is available.
   canonical = canonical || botPanels[0] || null;
 
   // Recreate legacy messages: an existing Embed panel must be replaced by a
