@@ -849,6 +849,23 @@ async function finishStreamSession(endedAt = new Date().toISOString()) {
     if (refreshedSession && String(refreshedSession.streamId) === String(session.streamId)) {
       Object.assign(session, refreshedSession);
     }
+
+    // A stream-end forced clock-out must be visible in the report even if a
+    // member's status was already changed to OFF before clockOutEveryone ran.
+    // Only close records that prove the member clocked in during this stream.
+    const forcedClockOutAt = new Date(endedAt).getTime();
+    session.attendance = session.attendance || {};
+    for (const person of session.expected || []) {
+      const discordId = String(person.discordId);
+      const attendance = session.attendance[discordId] || {};
+      if (attendance.firstClockInAt && !attendance.lastClockOutAt) {
+        attendance.lastClockOutAt = Number.isFinite(forcedClockOutAt) ? forcedClockOutAt : Date.now();
+        session.attendance[discordId] = attendance;
+        console.log("Stream-end forced clock-out recorded:", discordId, attendance.lastClockOutAt);
+      }
+    }
+    await db.set("activeStreamSession", session);
+
     const snapshotKey = "streamFinalization_" + String(session.streamId);
     let results = await db.get(snapshotKey).catch(() => null);
     if (!Array.isArray(results)) {
