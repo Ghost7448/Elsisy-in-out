@@ -8,6 +8,11 @@ const {
   ButtonBuilder,
   ButtonStyle,
   EmbedBuilder,
+  ContainerBuilder,
+  TextDisplayBuilder,
+  SeparatorBuilder,
+  SeparatorSpacingSize,
+  MessageFlags,
   SlashCommandBuilder,
   PermissionFlagsBits,
   ModalBuilder,
@@ -1152,40 +1157,67 @@ async function formatMemberList(userIds) {
   return value;
 }
 
-async function buildAttendanceEmbed(lists) {
+async function buildAttendanceContainer(lists, announcement = null) {
   const statusText = !kickStatusKnown
     ? (kickStatusError ? "🟠 تعذر التحقق من حالة اللايف" : "⚪ جاري التحقق من حالة اللايف...")
-    : kickLive
-      ? "🟢 LIVE"
-      : "🔴 OFFLINE";
+    : kickLive ? "🟢 LIVE" : "🔴 OFFLINE";
+  const container = new ContainerBuilder()
+    .setAccentColor(!kickStatusKnown ? 0xf1c40f : kickLive ? 0x2ecc71 : 0xe74c3c);
 
-  return new EmbedBuilder()
-    .setColor(!kickStatusKnown ? 0xf1c40f : kickLive ? 0x2ecc71 : 0xe74c3c)
-    .setTitle("📋 Staff Attendance")
-    .setDescription(
-      statusText + "\n" +
-      (kickStatusError ? "السبب: " + String(kickStatusError).slice(0, 250) + "\n" : "") +
-      "القناة: [" + KICK_USERNAME + "](https://kick.com/" + KICK_USERNAME + ")"
+  if (announcement) {
+    container.addTextDisplayComponents(
+      new TextDisplayBuilder().setContent(announcement)
+    );
+    container.addSeparatorComponents(
+      new SeparatorBuilder().setSpacing(SeparatorSpacingSize.Small)
+    );
+  }
+
+  container
+    .addTextDisplayComponents(
+      new TextDisplayBuilder().setContent(
+        "# 🎙️ Staff Attendance\n" +
+        statusText + "\n" +
+        (kickStatusError ? "السبب: " + String(kickStatusError).slice(0, 250) + "\n" : "") +
+        "القناة: [" + KICK_USERNAME + "](https://kick.com/" + KICK_USERNAME + ")"
+      )
     )
-    .addFields(
-      {
-        name: "🟢 IN (" + lists.working.length + ")",
-        value: await formatMemberList(lists.working),
-        inline: true
-      },
-      {
-        name: "🔴 OUT (" + lists.off.length + ")",
-        value: await formatMemberList(lists.off),
-        inline: true
-      },
-      {
-        name: "🟡 BREAK (" + lists.break.length + ")",
-        value: await formatMemberList(lists.break),
-        inline: true
-      }
+    .addSeparatorComponents(
+      new SeparatorBuilder().setSpacing(SeparatorSpacingSize.Small)
     )
-    .setFooter({ text: "Attendance updates automatically" })
-    .setTimestamp();
+    .addTextDisplayComponents(
+      new TextDisplayBuilder().setContent(
+        "### 🟢 IN (" + lists.working.length + ")\n" +
+        await formatMemberList(lists.working)
+      )
+    )
+    .addSeparatorComponents(
+      new SeparatorBuilder().setSpacing(SeparatorSpacingSize.Small)
+    )
+    .addTextDisplayComponents(
+      new TextDisplayBuilder().setContent(
+        "### 🔴 OUT (" + lists.off.length + ")\n" +
+        await formatMemberList(lists.off)
+      )
+    )
+    .addSeparatorComponents(
+      new SeparatorBuilder().setSpacing(SeparatorSpacingSize.Small)
+    )
+    .addTextDisplayComponents(
+      new TextDisplayBuilder().setContent(
+        "### 🟡 BREAK (" + lists.break.length + ")\n" +
+        await formatMemberList(lists.break)
+      )
+    )
+    .addSeparatorComponents(
+      new SeparatorBuilder().setSpacing(SeparatorSpacingSize.Small)
+    )
+    .addActionRowComponents(buildButtons())
+    .addTextDisplayComponents(
+      new TextDisplayBuilder().setContent("-# Attendance updates automatically")
+    );
+
+  return container;
 }
 
 function buildButtons() {
@@ -1222,10 +1254,11 @@ async function updateBoard(announcement = null) {
 
   try {
     await statusMessage.edit({
-      content: announcement || null,
-      allowedMentions: announcement ? { parse: [], roles: [LIVE_ANNOUNCE_ROLE_ID, LIVE_ANNOUNCE_ROLE_ID_2] } : { parse: [] },
-      embeds: [await buildAttendanceEmbed(lists)],
-      components: [buildButtons()]
+      flags: MessageFlags.IsComponentsV2,
+      components: [await buildAttendanceContainer(lists, announcement)],
+      allowedMentions: announcement
+        ? { parse: [], roles: [LIVE_ANNOUNCE_ROLE_ID, LIVE_ANNOUNCE_ROLE_ID_2] }
+        : { parse: [] }
     });
   } catch (error) {
     console.error("Could not update the attendance panel; it will be recreated:", error.message);
@@ -1244,16 +1277,10 @@ async function updateBoardStatusFast() {
     (kickStatusError ? "السبب: " + String(kickStatusError).slice(0, 250) + "\n" : "") +
     "القناة: [" + KICK_USERNAME + "](https://kick.com/" + KICK_USERNAME + ")";
   try {
-    const embed = statusMessage.embeds?.[0]
-      ? EmbedBuilder.from(statusMessage.embeds[0])
-      : await buildAttendanceEmbed({ working: [], off: [], break: [] });
-    embed
-      .setColor(!kickStatusKnown ? 0xf1c40f : kickLive ? 0x2ecc71 : 0xe74c3c)
-      .setDescription(description)
-      .setTimestamp();
+    const lists = await getAttendanceLists();
     await statusMessage.edit({
-      embeds: [embed],
-      components: [buildButtons()],
+      flags: MessageFlags.IsComponentsV2,
+      components: [await buildAttendanceContainer(lists)],
       allowedMentions: { parse: [] }
     });
     console.log("Attendance panel status-only update completed:", {
@@ -1497,6 +1524,19 @@ async function createOrUpdatePanel() {
   }
 
   const savedMessageId = await db.get("panelMessage");
+  let canonical = null;
+
+  // First fetch the saved panel directly. This supports both the old Embed panel
+  // and the new Components V2 container panel.
+  if (savedMessageId) {
+    try {
+      canonical = await channel.messages.fetch(String(savedMessageId));
+      if (canonical.author?.id !== client.user.id) canonical = null;
+    } catch (error) {
+      if (Number(error.code) !== 10008) throw error;
+    }
+  }
+
   const recentMessages = await channel.messages.fetch({ limit: 100 });
   const botPanels = [...recentMessages.values()]
     .filter(message =>
@@ -1505,8 +1545,8 @@ async function createOrUpdatePanel() {
     )
     .sort((a, b) => b.createdTimestamp - a.createdTimestamp);
 
-  // Prefer the saved canonical message; otherwise keep the newest existing panel.
-  let canonical = botPanels.find(message => message.id === savedMessageId) || botPanels[0] || null;
+  // Fall back to the newest legacy Embed panel when no saved message is available.
+  canonical = canonical || botPanels[0] || null;
   for (const duplicate of botPanels) {
     if (canonical && duplicate.id === canonical.id) continue;
     await duplicate.delete().catch(error => {
@@ -1524,8 +1564,8 @@ async function createOrUpdatePanel() {
 
   const lists = await getAttendanceLists();
   statusMessage = await channel.send({
-    embeds: [await buildAttendanceEmbed(lists)],
-    components: [buildButtons()],
+    flags: MessageFlags.IsComponentsV2,
+    components: [await buildAttendanceContainer(lists)],
     allowedMentions: { parse: [] }
   });
   await db.set("panelMessage", statusMessage.id);
