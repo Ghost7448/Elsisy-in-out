@@ -1158,11 +1158,10 @@ async function formatMemberList(userIds) {
 }
 
 async function buildAttendanceContainer(lists, announcement = null) {
-  const statusText = !kickStatusKnown
-    ? (kickStatusError ? "🟠 تعذر التحقق من حالة اللايف" : "⚪ جاري التحقق من حالة اللايف...")
-    : kickLive ? "🟢 LIVE" : "🔴 OFFLINE";
+  // Always show a simple LIVE/OFFLINE state; never expose the startup checking state.
+  const statusText = kickLive ? "🟢 LIVE" : "🔴 OFFLINE";
   const container = new ContainerBuilder()
-    .setAccentColor(!kickStatusKnown ? 0xf1c40f : kickLive ? 0x2ecc71 : 0xe74c3c);
+    .setAccentColor(kickLive ? 0x2ecc71 : 0xe74c3c);
 
   if (announcement) {
     container.addTextDisplayComponents(
@@ -1261,9 +1260,7 @@ async function updateBoard(announcement = null) {
 async function updateBoardStatusFast() {
   if (!statusMessage) return;
   const startedAt = Date.now();
-  const statusText = !kickStatusKnown
-    ? (kickStatusError ? "🟠 تعذر التحقق من حالة اللايف" : "⚪ جاري التحقق من حالة اللايف...")
-    : kickLive ? "🟢 LIVE" : "🔴 OFFLINE";
+  const statusText = kickLive ? "🟢 LIVE" : "🔴 OFFLINE";
   const description = statusText + "\n" +
     (kickStatusError ? "السبب: " + String(kickStatusError).slice(0, 250) + "\n" : "") +
     "القناة: [" + KICK_USERNAME + "](https://kick.com/" + KICK_USERNAME + ")";
