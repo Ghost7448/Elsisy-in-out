@@ -1187,19 +1187,19 @@ async function buildAttendanceContainer(lists, announcement = null) {
     )
     .addTextDisplayComponents(
       new TextDisplayBuilder().setContent(
-        "### 🟢 IN (" + lists.working.length + ")\\n" +
+        "### 🟢 IN (" + lists.working.length + ")\n" +
         await formatMemberList(lists.working)
       )
     )
     .addTextDisplayComponents(
       new TextDisplayBuilder().setContent(
-        "### 🔴 OUT (" + lists.off.length + ")\\n" +
+        "### 🔴 OUT (" + lists.off.length + ")\n" +
         await formatMemberList(lists.off)
       )
     )
     .addTextDisplayComponents(
       new TextDisplayBuilder().setContent(
-        "### 🟡 BREAK (" + lists.break.length + ")\\n" +
+        "### 🟡 BREAK (" + lists.break.length + ")\n" +
         await formatMemberList(lists.break)
       )
     )
@@ -1486,7 +1486,7 @@ async function refreshKickStatus() {
         ? "Kick API اتأخر في الرد لأكتر من 15 ثانية."
         : (error.message || "Unknown Kick API error");
       const detailedKickError = describeKickError(error);
-      console.error("Kick live status check failed (full details):\\n" + detailedKickError);
+      console.error("Kick live status check failed (full details):\n" + detailedKickError);
 
       // Always refresh the panel, including the first failed check, so it does not
       // remain stuck on the generic checking message.
